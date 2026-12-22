@@ -7,6 +7,7 @@
   <title>Pinea Deck · 副屏与板端管控台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect width='28' height='28' rx='6' fill='%230D1017'/%3E%3Crect x='3' y='3' width='9.5' height='9.5' rx='2.2' fill='%2338BDF8' fill-opacity='0.28' stroke='%2338BDF8' stroke-width='1.5'/%3E%3Crect x='15.5' y='3' width='9.5' height='9.5' rx='2.2' fill='%2334D399' fill-opacity='0.28' stroke='%2334D399' stroke-width='1.5'/%3E%3Crect x='3' y='15.5' width='9.5' height='9.5' rx='2.2' fill='%23171C26' stroke='%23364359' stroke-width='1.5'/%3E%3Crect x='15.5' y='15.5' width='9.5' height='9.5' rx='2.2' fill='%23FBBF24' fill-opacity='0.24' stroke='%23FBBF24' stroke-width='1.5'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/vendor/lottie_light_canvas.min.js" defer></script>
   <script src="/static/qr.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
@@ -76,7 +77,10 @@
             <div class="card-header-actions">
               <span class="fg-indicator">
                 <span class="fg-label">前台</span>
-                <button type="button" id="board-fg-app" class="fg-app-btn mono-pill" title="点击定位当前前台应用卡片">--</button>
+                <button type="button" id="board-fg-app" class="fg-app-btn mono-pill" title="点击定位当前前台应用卡片">
+                  <span id="board-fg-icon" class="fg-app-icon" aria-hidden="true" hidden></span>
+                  <span id="board-fg-app-text">--</span>
+                </button>
               </span>
               <button type="button" id="btn-stop-fg" class="btn btn-xs btn-secondary" disabled>
                 回桌面

@@ -253,6 +253,22 @@ def create_app(
         except Exception as exc:
             raise _translate_board_error(exc) from exc
 
+    @board_router.get("/apps/{app_id}/icon")
+    def board_app_icon(app_id: str, request: Request) -> Response:
+        try:
+            data, media_type, etag = manager.get_app_icon(app_id)
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
+
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
+        return Response(content=data, media_type=media_type, headers=headers)
+
     @board_router.post("/apps/{app_id}/launch")
     def board_launch_app(app_id: str) -> dict[str, Any]:
         try:

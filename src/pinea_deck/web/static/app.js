@@ -85,6 +85,13 @@
       trail: [],
       fadeOutStartTs: 0,
     },
+    icons: {
+      jsonCache: new Map(),
+      lottieEntries: new Map(),
+      observer: null,
+      fgKey: "",
+      fgAnim: null,
+    },
   };
 
   const copyTimers = new WeakMap();
@@ -116,6 +123,8 @@
       "board-host-tag",
       "board-link-tag",
       "board-fg-app",
+      "board-fg-icon",
+      "board-fg-app-text",
       "btn-stop-fg",
       "board-offline-banner",
       "board-offline-reason",
@@ -1077,10 +1086,15 @@
 
     const health = (data && data.health) || null;
     if (!state.boardOnline || !health) {
-      if (els["board-fg-app"]) {
+      if (els["board-fg-app-text"]) {
+        els["board-fg-app-text"].textContent = "--";
+      } else if (els["board-fg-app"]) {
         els["board-fg-app"].textContent = "--";
+      }
+      if (els["board-fg-app"]) {
         els["board-fg-app"].title = "板端离线";
       }
+      renderForegroundAppIcon("");
       setMeter(els["board-os-mem-bar"], els["board-os-mem-pct"], null);
       if (els["board-os-mem-detail"]) els["board-os-mem-detail"].textContent = "-- / -- MB";
       if (els["board-os-mem-avail"]) els["board-os-mem-avail"].textContent = "可用 -- MB";
@@ -1107,11 +1121,16 @@
 
     // 前台应用（点击可跳转高亮定位）
     const fgApp = health.foreground_app || "launcher";
-    if (els["board-fg-app"]) {
+    if (els["board-fg-app-text"]) {
+      els["board-fg-app-text"].textContent = fgApp;
+    } else if (els["board-fg-app"]) {
       els["board-fg-app"].textContent = fgApp;
+    }
+    if (els["board-fg-app"]) {
       els["board-fg-app"].title =
         fgApp === "launcher" ? "当前位于系统桌面" : `点击定位前台应用：${fgApp}`;
     }
+    renderForegroundAppIcon(fgApp);
 
     // OS 内存
     const osUsed = toFiniteNumber(health.os_mem_used_mb);
@@ -1191,6 +1210,448 @@
     updateActionAvailability();
   }
 
+  /* ==================== 板端应用图标与离线 Lottie 渲染引擎 ==================== */
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  function svgEl(tag, attrs = {}) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, String(v));
+    }
+    return node;
+  }
+
+  function createFallbackIconSvg(appId, group, sizePx = 22) {
+    const idLower = String(appId || "").toLowerCase();
+    const wrap = document.createElement("span");
+    const toneClass =
+      group === "custom"
+        ? "tone-custom"
+        : group === "modelbest"
+          ? "tone-modelbest"
+          : group === "sipeed"
+            ? "tone-sipeed"
+            : "";
+    wrap.className = toneClass ? `app-icon-fallback ${toneClass}` : "app-icon-fallback";
+    wrap.setAttribute("aria-hidden", "true");
+
+    const svg = svgEl("svg", {
+      viewBox: "0 0 24 24",
+      width: sizePx,
+      height: sizePx,
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.8",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+    });
+
+    if (idLower === "launcher") {
+      svg.append(
+        svgEl("rect", { x: 3.5, y: 3.5, width: 7, height: 7, rx: 1.8 }),
+        svgEl("rect", { x: 13.5, y: 3.5, width: 7, height: 7, rx: 1.8 }),
+        svgEl("rect", { x: 3.5, y: 13.5, width: 7, height: 7, rx: 1.8 }),
+        svgEl("rect", { x: 13.5, y: 13.5, width: 7, height: 7, rx: 1.8 }),
+      );
+    } else if (idLower.includes("update")) {
+      svg.append(
+        svgEl("path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }),
+        svgEl("polyline", { points: "21 3 21 9 15 9" }),
+        svgEl("path", { d: "M12 8v5l3 2" }),
+      );
+    } else if (group === "custom") {
+      svg.append(
+        svgEl("rect", { x: 4, y: 4, width: 16, height: 16, rx: 3.5 }),
+        svgEl("path", { d: "M9 9h6v6H9z" }),
+      );
+    } else if (group === "modelbest") {
+      svg.append(
+        svgEl("circle", { cx: 12, cy: 12, r: 3.2 }),
+        svgEl("path", { d: "M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" }),
+      );
+    } else {
+      svg.append(
+        svgEl("rect", { x: 4, y: 4, width: 16, height: 16, rx: 4 }),
+        svgEl("circle", { cx: 12, cy: 12, r: 3.5 }),
+      );
+    }
+
+    wrap.append(svg);
+    return wrap;
+  }
+
+  function fetchLottieJson(url) {
+    if (!url) return Promise.resolve(null);
+    if (state.icons.jsonCache.has(url)) {
+      return state.icons.jsonCache.get(url);
+    }
+    const promise = fetch(url, { credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data || typeof data !== "object" || !Array.isArray(data.layers)) {
+          state.icons.jsonCache.delete(url);
+          return null;
+        }
+        return data;
+      })
+      .catch(() => {
+        state.icons.jsonCache.delete(url);
+        return null;
+      });
+    state.icons.jsonCache.set(url, promise);
+    return promise;
+  }
+
+  function cloneLottieData(data) {
+    if (typeof structuredClone === "function") {
+      return structuredClone(data);
+    }
+    return JSON.parse(JSON.stringify(data));
+  }
+
+  function canvasHasVisiblePixels(hostEl) {
+    const canvas = hostEl && hostEl.querySelector("canvas");
+    if (!canvas || !canvas.width || !canvas.height) return false;
+    try {
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return true;
+      const sample = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let nonZero = 0;
+      const step = Math.max(4, Math.floor(sample.length / 400) * 4);
+      for (let i = 3; i < sample.length; i += step) {
+        if (sample[i] > 24) {
+          nonZero += 1;
+          if (nonZero >= 6) return true;
+        }
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  function pickNonBlankLottieFrame(anim, hostEl) {
+    const total = Math.max(0, Math.floor((anim.totalFrames || 1) - 1));
+    const candidates = [
+      Math.round(total * 0.5),
+      Math.round(total * 0.35),
+      0,
+      Math.round(total * 0.75),
+      total,
+    ];
+    for (const frame of candidates) {
+      try {
+        anim.goToAndStop(frame, true);
+      } catch {
+        return 0;
+      }
+      if (canvasHasVisiblePixels(hostEl)) {
+        return frame;
+      }
+    }
+    try {
+      anim.goToAndStop(Math.round(total * 0.5), true);
+    } catch {
+      // 忽略异常帧
+    }
+    return Math.round(total * 0.5);
+  }
+
+  function syncLottiePlayback(entry) {
+    if (!entry || !entry.anim || entry.destroyed) return;
+    const panelHidden = Boolean(entry.gridEl && entry.gridEl.closest("[hidden]"));
+    const shouldPlay =
+      entry.visible &&
+      !panelHidden &&
+      (entry.hovered || entry.focused) &&
+      !prefersReducedMotion() &&
+      !document.hidden;
+    try {
+      if (shouldPlay) {
+        entry.anim.play();
+      } else {
+        entry.anim.goToAndStop(entry.staticFrame, true);
+      }
+    } catch {
+      // 忽略已销毁实例
+    }
+  }
+
+  async function mountCardLottie(entry) {
+    if (!entry || entry.loading || entry.anim || entry.destroyed) return;
+    if (typeof window.lottie === "undefined" || typeof window.lottie.loadAnimation !== "function") {
+      return;
+    }
+    entry.loading = true;
+    const rawData = await fetchLottieJson(entry.iconUrl);
+    entry.loading = false;
+    if (entry.destroyed || !entry.slotEl.isConnected || !rawData) return;
+
+    const host = document.createElement("div");
+    host.className = "app-icon-lottie";
+    entry.slotEl.replaceChildren(host);
+    try {
+      const anim = window.lottie.loadAnimation({
+        container: host,
+        renderer: "canvas",
+        loop: true,
+        autoplay: false,
+        animationData: cloneLottieData(rawData),
+        rendererSettings: {
+          preserveAspectRatio: "xMidYMid meet",
+          clearCanvas: true,
+          dpr: Math.min(window.devicePixelRatio || 1, 2),
+        },
+      });
+      entry.anim = anim;
+      entry.hostEl = host;
+      entry.staticFrame = pickNonBlankLottieFrame(anim, host);
+      syncLottiePlayback(entry);
+    } catch {
+      entry.slotEl.replaceChildren(createFallbackIconSvg(entry.appId, entry.group, 22));
+    }
+  }
+
+  function ensureLottieObserver() {
+    if (state.icons.observer || typeof IntersectionObserver !== "function") {
+      return state.icons.observer;
+    }
+    state.icons.observer = new IntersectionObserver(
+      (records) => {
+        for (const rec of records) {
+          const entry = state.icons.lottieEntries.get(rec.target);
+          if (!entry || entry.destroyed) continue;
+          entry.visible = rec.isIntersecting;
+          if (entry.visible) {
+            if (!entry.anim) {
+              void mountCardLottie(entry);
+            } else {
+              syncLottiePlayback(entry);
+            }
+          } else if (entry.anim) {
+            syncLottiePlayback(entry);
+          }
+        }
+      },
+      { rootMargin: "120px 0px", threshold: 0.01 },
+    );
+    return state.icons.observer;
+  }
+
+  function destroyGridLotties(gridEl) {
+    if (!gridEl) return;
+    const observer = state.icons.observer;
+    for (const [slotEl, entry] of listLottieEntriesForGrid(gridEl)) {
+      entry.destroyed = true;
+      if (observer) observer.unobserve(slotEl);
+      if (entry.anim) {
+        try {
+          entry.anim.destroy();
+        } catch {
+          // 忽略
+        }
+        entry.anim = null;
+      }
+      state.icons.lottieEntries.delete(slotEl);
+    }
+  }
+
+  function listLottieEntriesForGrid(gridEl) {
+    const matched = [];
+    for (const pair of state.icons.lottieEntries.entries()) {
+      if (pair[1].gridEl === gridEl) {
+        matched.push(pair);
+      }
+    }
+    return matched;
+  }
+
+  function pauseAllCardLotties() {
+    for (const entry of state.icons.lottieEntries.values()) {
+      syncLottiePlayback(entry);
+    }
+  }
+
+  function createAppIconSlot(app, cardEl, gridEl) {
+    const slot = document.createElement("div");
+    slot.className = "app-icon-slot";
+    const appId = String(app.id || "");
+    const group = String(app.group || "");
+    const iconType = String(app.icon_type || "none");
+    const iconUrl = String(app.icon_url || "");
+    slot.dataset.iconType = iconType;
+
+    if (iconType === "image" && iconUrl) {
+      const img = document.createElement("img");
+      img.className = "app-icon-img";
+      img.src = iconUrl;
+      img.alt = "";
+      img.width = 32;
+      img.height = 32;
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.addEventListener("error", () => {
+        slot.dataset.iconType = "fallback";
+        slot.replaceChildren(createFallbackIconSvg(appId, group, 22));
+      });
+      slot.append(img);
+      return slot;
+    }
+
+    if (iconType === "lottie" && iconUrl) {
+      // 首屏未加载完成前先展示语义占位，进入可视区后平滑挂载离线 Canvas Lottie
+      slot.append(createFallbackIconSvg(appId, group, 22));
+      const entry = {
+        slotEl: slot,
+        cardEl,
+        gridEl,
+        appId,
+        group,
+        iconUrl,
+        visible: false,
+        hovered: false,
+        focused: false,
+        loading: false,
+        destroyed: false,
+        anim: null,
+        hostEl: null,
+        staticFrame: 0,
+      };
+      state.icons.lottieEntries.set(slot, entry);
+
+      cardEl.addEventListener("mouseenter", () => {
+        entry.hovered = true;
+        if (!entry.anim && entry.visible) {
+          void mountCardLottie(entry);
+        } else {
+          syncLottiePlayback(entry);
+        }
+      });
+      cardEl.addEventListener("mouseleave", () => {
+        entry.hovered = false;
+        syncLottiePlayback(entry);
+      });
+      cardEl.addEventListener("focusin", () => {
+        entry.focused = true;
+        if (!entry.anim && entry.visible) {
+          void mountCardLottie(entry);
+        } else {
+          syncLottiePlayback(entry);
+        }
+      });
+      cardEl.addEventListener("focusout", (ev) => {
+        if (ev.relatedTarget && cardEl.contains(ev.relatedTarget)) return;
+        entry.focused = false;
+        syncLottiePlayback(entry);
+      });
+
+      const observer = ensureLottieObserver();
+      if (observer) {
+        observer.observe(slot);
+      } else {
+        entry.visible = true;
+        void mountCardLottie(entry);
+      }
+      return slot;
+    }
+
+    slot.append(createFallbackIconSvg(appId, group, 22));
+    return slot;
+  }
+
+  function findAppMetaById(appId) {
+    const groups = state.boardApps && state.boardApps.groups;
+    if (!groups || !appId) return null;
+    for (const key of GROUPS) {
+      const list = Array.isArray(groups[key]) ? groups[key] : [];
+      const found = list.find((item) => item && item.id === appId);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function destroyFgLottie() {
+    if (state.icons.fgAnim) {
+      try {
+        state.icons.fgAnim.destroy();
+      } catch {
+        // 忽略
+      }
+      state.icons.fgAnim = null;
+    }
+  }
+
+  function renderForegroundAppIcon(fgAppId) {
+    const iconBox = els["board-fg-icon"];
+    if (!iconBox) return;
+    if (!fgAppId) {
+      destroyFgLottie();
+      state.icons.fgKey = "";
+      iconBox.hidden = true;
+      iconBox.replaceChildren();
+      return;
+    }
+
+    const app = findAppMetaById(fgAppId);
+    const iconType = (app && app.icon_type) || "none";
+    const iconUrl = (app && app.icon_url) || "";
+    const group = (app && app.group) || "";
+    const nextKey = `${fgAppId}|${iconType}|${iconUrl}`;
+    if (state.icons.fgKey === nextKey && !iconBox.hidden) {
+      return;
+    }
+    state.icons.fgKey = nextKey;
+    destroyFgLottie();
+    iconBox.hidden = false;
+
+    if (iconType === "image" && iconUrl) {
+      const img = document.createElement("img");
+      img.className = "fg-app-icon-img";
+      img.src = iconUrl;
+      img.alt = "";
+      img.width = 14;
+      img.height = 14;
+      img.addEventListener("error", () => {
+        if (state.icons.fgKey === nextKey) {
+          iconBox.replaceChildren(createFallbackIconSvg(fgAppId, group, 13));
+        }
+      });
+      iconBox.replaceChildren(img);
+      return;
+    }
+
+    if (iconType === "lottie" && iconUrl && typeof window.lottie !== "undefined") {
+      iconBox.replaceChildren(createFallbackIconSvg(fgAppId, group, 13));
+      void fetchLottieJson(iconUrl).then((rawData) => {
+        if (state.icons.fgKey !== nextKey || !rawData) return;
+        const host = document.createElement("div");
+        host.className = "fg-app-icon-lottie";
+        iconBox.replaceChildren(host);
+        try {
+          const anim = window.lottie.loadAnimation({
+            container: host,
+            renderer: "canvas",
+            loop: false,
+            autoplay: false,
+            animationData: cloneLottieData(rawData),
+            rendererSettings: {
+              preserveAspectRatio: "xMidYMid meet",
+              clearCanvas: true,
+              dpr: Math.min(window.devicePixelRatio || 1, 2),
+            },
+          });
+          state.icons.fgAnim = anim;
+          pickNonBlankLottieFrame(anim, host);
+        } catch {
+          iconBox.replaceChildren(createFallbackIconSvg(fgAppId, group, 13));
+        }
+      });
+      return;
+    }
+
+    iconBox.replaceChildren(createFallbackIconSvg(fgAppId, group, 13));
+  }
+
   /* 渲染板端应用管理台（含跨组搜索可见性与视觉降噪） */
   function matchesSearch(app, query) {
     if (!query) return true;
@@ -1260,6 +1721,14 @@
       renderAppGroup(key, filteredMap[key], data);
     }
 
+    const currentFg =
+      (state.boardStatus && state.boardStatus.health && state.boardStatus.health.foreground_app) ||
+      (data && data.foreground_app) ||
+      "";
+    if (state.boardOnline && currentFg) {
+      renderForegroundAppIcon(currentFg);
+    }
+
     updateActionAvailability();
   }
 
@@ -1300,6 +1769,8 @@
     const grid = els[`grid-${groupKey}`];
     if (!grid) return;
 
+    destroyGridLotties(grid);
+
     if (!payload || !payload.online) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
@@ -1336,6 +1807,11 @@
       const head = document.createElement("div");
       head.className = "app-card-head";
 
+      const headMain = document.createElement("div");
+      headMain.className = "app-head-main";
+
+      const iconSlot = createAppIconSlot(app, card, grid);
+
       const nameBlock = document.createElement("div");
       nameBlock.className = "app-name-block";
 
@@ -1353,7 +1829,8 @@
         nameBlock.append(subEl);
       }
 
-      head.append(nameBlock);
+      headMain.append(iconSlot, nameBlock);
+      head.append(headMain);
 
       // 视觉降噪：仅运行中卡片显示绿色「运行中」胶囊，移除非运行态冗余「已安装」胶囊
       if (isRunning) {
@@ -1959,6 +2436,7 @@
         panel.hidden = key !== groupKey;
       }
     }
+    pauseAllCardLotties();
   }
 
   function clearSearch(options = {}) {
@@ -3139,8 +3617,9 @@
     canvas.addEventListener("pointercancel", releasePointer);
     canvas.addEventListener("lostpointercapture", releasePointer);
 
-    // 后台 5s 自动休眠 + 切回前台自动唤醒
+    // 后台 5s 自动休眠 + 切回前台自动唤醒（同时暂停离屏 Lottie）
     document.addEventListener("visibilitychange", () => {
+      pauseAllCardLotties();
       if (!state.mirror.expanded) return;
       if (document.hidden) {
         clearTimeout(state.mirror.hiddenTimer);
@@ -3164,6 +3643,10 @@
     });
 
     window.addEventListener("beforeunload", () => {
+      destroyFgLottie();
+      for (const key of GROUPS) {
+        destroyGridLotties(els[`grid-${key}`]);
+      }
       if (state.mirror.ws) {
         disconnectMirror("页面关闭", { markSleeping: false, manual: true });
       }

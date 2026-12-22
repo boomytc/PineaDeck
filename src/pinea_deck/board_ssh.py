@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import configparser
+import hashlib
 import io
+import json
 import os
 import re
 import shlex
 import subprocess
 import tarfile
-from pathlib import Path
+import threading
+from collections.abc import Iterable
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pinea_deck.config import AppConfig, ExternalProjectConfig
@@ -21,6 +25,14 @@ IMMUTABLE_PROTECTED_APP_IDS = frozenset({"launcher", "settings", "app_store"})
 IMMUTABLE_PROTECTED_AUTHOR_KEYWORDS = ("sipeed", "modelbest", "neucrack")
 VALID_POWER_ACTIONS = frozenset({"poweroff", "reboot"})
 BOARD_ARCHIVE_EXCLUDE_NAMES = frozenset({"__pycache__", ".DS_Store", "data"})
+ICON_MEDIA_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".json": "application/json; charset=utf-8",
+}
+MAX_ICON_FILE_BYTES = 2 * 1024 * 1024
 
 
 class BoardError(RuntimeError):
@@ -41,6 +53,42 @@ def validate_app_id(app_id: str) -> str:
     if not APP_ID_RE.fullmatch(cleaned):
         raise ValueError(f"非法应用 ID: {app_id!r}")
     return cleaned
+
+
+def validate_icon_relpath(raw_path: str) -> tuple[str, str]:
+    """校验并归一化应用目录内图标相对路径，返回 `(clean_rel, icon_type)`。"""
+    cleaned = raw_path.strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or "\x00" in cleaned:
+        return "", "none"
+    posix = PurePosixPath(cleaned)
+    parts = [part for part in posix.parts if part not in ("", ".")]
+    if not parts or any(part == ".." or part.startswith("/") for part in parts):
+        return "", "none"
+    normalized = "/".join(parts)
+    ext = PurePosixPath(normalized).suffix.lower()
+    if ext not in ICON_MEDIA_TYPES:
+        return "", "none"
+    icon_type = "lottie" if ext == ".json" else "image"
+    return normalized, icon_type
+
+
+def parse_icon_stats(text: str) -> dict[str, tuple[str, str]]:
+    """解析板端 `===ICONSTAT===` 输出，返回 `{app_id: (icon_rel, version_sig)}`。"""
+    stats: dict[str, tuple[str, str]] = {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        raw_id, raw_rel, raw_ver = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        try:
+            clean_id = validate_app_id(raw_id)
+        except ValueError:
+            continue
+        clean_rel, icon_type = validate_icon_relpath(raw_rel)
+        if icon_type == "none" or not raw_ver:
+            continue
+        stats[clean_id] = (clean_rel, raw_ver)
+    return stats
 
 
 def is_usb_host(host: str) -> bool:
@@ -219,6 +267,7 @@ def parse_app_info(
     foreground_app: str = "",
     preinstalled_authors: list[str] | tuple[str, ...] = (),
     protected_app_ids: list[str] | tuple[str, ...] = (),
+    icon_stats: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """解析 `/maixapp/apps/app.info` 并按 custom / modelbest / sipeed 分组。"""
     groups: dict[str, list[dict[str, Any]]] = {"custom": [], "modelbest": [], "sipeed": []}
@@ -244,6 +293,20 @@ def parse_app_info(
         author = (entry.get("author") or "").strip()
         desc = (entry.get("desc[zh]") or entry.get("desc") or "").strip()
 
+        icon_rel, icon_type = validate_icon_relpath(entry.get("icon") or "")
+        icon_version = ""
+        if icon_stats is not None:
+            stat_entry = icon_stats.get(app_id)
+            if stat_entry is not None:
+                icon_rel, icon_version = stat_entry
+                _, icon_type = validate_icon_relpath(icon_rel)
+            else:
+                icon_rel, icon_type, icon_version = "", "none", ""
+
+        icon_url = ""
+        if icon_type != "none" and APP_ID_RE.fullmatch(app_id):
+            icon_url = f"/api/board/apps/{app_id}/icon?v={icon_version}" if icon_version else f"/api/board/apps/{app_id}/icon"
+
         group, removable = classify_app(
             app_id=app_id,
             author=author,
@@ -261,6 +324,10 @@ def parse_app_info(
                 "group": group,
                 "running": bool(foreground_app and app_id == foreground_app),
                 "removable": removable,
+                "icon_rel": icon_rel,
+                "icon_type": icon_type,
+                "icon_version": icon_version,
+                "icon_url": icon_url,
             }
         )
 
@@ -412,12 +479,75 @@ def build_status_probe_script() -> str:
     )
 
 
+def build_apps_probe_script(apps_dir: str) -> str:
+    """构造单次往返采集前台应用、app.info 与全量图标指纹的远端命令。"""
+    apps_info_path = f"{apps_dir}/app.info"
+    stat_py = (
+        "import configparser, os, sys\n"
+        "apps_dir = sys.argv[1]\n"
+        "info_path = os.path.join(apps_dir, 'app.info')\n"
+        "if not os.path.isfile(info_path): sys.exit(0)\n"
+        "cp = configparser.ConfigParser(interpolation=None, strict=False)\n"
+        "try:\n"
+        "  cp.read(info_path, encoding='utf-8')\n"
+        "except Exception:\n"
+        "  sys.exit(0)\n"
+        "for sec in cp.sections():\n"
+        "  if sec.strip().lower() == 'basic': continue\n"
+        "  aid = (cp[sec].get('id') or sec).strip()\n"
+        "  rel = (cp[sec].get('icon') or '').strip().replace('\\\\', '/')\n"
+        "  if not aid or not rel or rel.startswith('/') or '..' in rel.split('/'): continue\n"
+        "  app_root = os.path.realpath(os.path.join(apps_dir, aid))\n"
+        "  full = os.path.realpath(os.path.join(app_root, rel))\n"
+        "  if not (full.startswith(app_root + os.sep) and os.path.isfile(full)): continue\n"
+        "  try:\n"
+        "    st = os.stat(full)\n"
+        "    print(f'{aid}\\t{rel}\\t{st.st_mtime_ns}:{st.st_size}')\n"
+        "  except OSError:\n"
+        "    pass\n"
+    )
+    return (
+        'echo "===FG==="; ps -eo pid=,args= 2>/dev/null || ps aux 2>/dev/null || true; '
+        f'echo "===APPINFO==="; cat {shlex.quote(apps_info_path)} 2>/dev/null || true; '
+        'echo "===ICONSTAT==="; '
+        f"python3 -c {shlex.quote(stat_py)} {shlex.quote(apps_dir)} 2>/dev/null || true"
+    )
+
+
+def build_icon_tar_script(apps_dir: str) -> str:
+    """构造单次往返按需打包多个板端应用图标为 tar.gz 流到 stdout 的远端命令。"""
+    pack_py = (
+        "import json, os, sys, tarfile\n"
+        "apps_dir = sys.argv[1]\n"
+        "items = json.loads(sys.stdin.read() or '[]')\n"
+        "with tarfile.open(fileobj=sys.stdout.buffer, mode='w|gz') as tf:\n"
+        "  for item in items:\n"
+        "    if not isinstance(item, list) or len(item) != 3: continue\n"
+        "    aid, rel, arcname = item\n"
+        "    app_root = os.path.realpath(os.path.join(apps_dir, aid))\n"
+        "    full = os.path.realpath(os.path.join(app_root, rel))\n"
+        "    if not (full.startswith(app_root + os.sep) and os.path.isfile(full)): continue\n"
+        "    try:\n"
+        "      if os.path.getsize(full) > 2097152: continue\n"
+        "      tf.add(full, arcname=arcname, recursive=False)\n"
+        "    except OSError:\n"
+        "      pass\n"
+    )
+    return f"python3 -c {shlex.quote(pack_py)} {shlex.quote(apps_dir)}"
+
+
 class BoardSSHManager:
     """基于系统 `ssh` 的板端状态查询、应用管控与部署管理器。"""
 
     def __init__(self, config: AppConfig, product_root: Path | None = None) -> None:
         self._config = config
         self._product_root = (product_root or config.product_root).resolve()
+        self._icon_cache_dir = self._product_root / "storage" / "icon_cache"
+        self._icon_files_dir = self._icon_cache_dir / "files"
+        self._icon_manifest_path = self._icon_cache_dir / "manifest.json"
+        self._icon_sync_lock = threading.Lock()
+        self._icon_index: dict[str, dict[str, str]] = {}
+        self._last_active_host: str = ""
 
     def build_ssh_cmd(self, host: str, remote_cmd: str) -> list[str]:
         """组装无交互 SSH 命令参数，所有配置项严格隔离传入。"""
@@ -580,11 +710,7 @@ class BoardSSHManager:
 
     def list_apps(self) -> dict[str, Any]:
         """解析板端 `/maixapp/apps/app.info` 并按组返回应用列表与外部项目列表。"""
-        apps_info_path = f"{self._config.board.apps_dir}/app.info"
-        probe_cmd = (
-            'echo "===FG==="; ps -eo pid=,args= 2>/dev/null || ps aux 2>/dev/null || true; '
-            f'echo "===APPINFO==="; cat {shlex.quote(apps_info_path)} 2>/dev/null || true'
-        )
+        probe_cmd = build_apps_probe_script(self._config.board.apps_dir)
         external_summary = self._external_projects_summary()
         try:
             active_host, proc = self.run_ssh(probe_cmd)
@@ -598,14 +724,30 @@ class BoardSSHManager:
                 "external_projects": external_summary,
             }
 
+        self._last_active_host = active_host
         sections = _split_probe_sections(proc.stdout.decode("utf-8", errors="replace"))
         foreground = parse_foreground_app(sections.get("FG", ""))
+        icon_stats = parse_icon_stats(sections["ICONSTAT"]) if "ICONSTAT" in sections else None
         groups = parse_app_info(
             sections.get("APPINFO", ""),
             foreground_app=foreground,
             preinstalled_authors=self._config.board.preinstalled_authors,
             protected_app_ids=self._config.board.protected_app_ids,
+            icon_stats=icon_stats,
         )
+        new_index: dict[str, dict[str, str]] = {}
+        for group_items in groups.values():
+            for item in group_items:
+                if item.get("icon_type") != "none" and item.get("icon_rel"):
+                    ext = PurePosixPath(item["icon_rel"]).suffix.lower()
+                    new_index[item["id"]] = {
+                        "rel": item["icon_rel"],
+                        "ext": ext,
+                        "type": item["icon_type"],
+                        "version": item.get("icon_version", ""),
+                    }
+        with self._icon_sync_lock:
+            self._icon_index = new_index
         return {
             "online": True,
             "active_host": active_host,
@@ -613,6 +755,201 @@ class BoardSSHManager:
             "groups": groups,
             "external_projects": external_summary,
         }
+
+    def _load_icon_manifest(self) -> dict[str, dict[str, str]]:
+        if not self._icon_manifest_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self._icon_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        icons = raw.get("icons") if isinstance(raw, dict) else None
+        if not isinstance(icons, dict):
+            return {}
+        clean: dict[str, dict[str, str]] = {}
+        for app_id, meta in icons.items():
+            if isinstance(app_id, str) and isinstance(meta, dict) and isinstance(meta.get("file"), str):
+                clean[app_id] = {str(k): str(v) for k, v in meta.items() if isinstance(v, str)}
+        return clean
+
+    def _save_icon_manifest(self, manifest: dict[str, dict[str, str]]) -> None:
+        self._icon_cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._icon_manifest_path.with_suffix(".json.tmp")
+        tmp_path.write_text(
+            json.dumps({"icons": manifest}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, self._icon_manifest_path)
+
+    def _read_cached_icon(self, entry: dict[str, str] | None) -> tuple[bytes, str, str] | None:
+        if not entry:
+            return None
+        file_name = entry.get("file", "")
+        ext = entry.get("ext", "").lower()
+        media_type = ICON_MEDIA_TYPES.get(ext)
+        if not file_name or not media_type or "/" in file_name or "\\" in file_name or ".." in file_name:
+            return None
+        file_path = self._icon_files_dir / file_name
+        if not file_path.is_file():
+            return None
+        try:
+            data = file_path.read_bytes()
+        except OSError:
+            return None
+        if not data or len(data) > MAX_ICON_FILE_BYTES:
+            return None
+        version = entry.get("version", "")
+        etag_token = version if version else hashlib.sha256(data).hexdigest()[:16]
+        return data, media_type, f'W/"{etag_token}"'
+
+    def _invalidate_cached_icons(self, app_ids: Iterable[str], *, remove_files: bool = False) -> None:
+        clean_ids = [aid for aid in app_ids if aid]
+        if not clean_ids:
+            return
+        with self._icon_sync_lock:
+            manifest = self._load_icon_manifest()
+            changed = False
+            for aid in clean_ids:
+                self._icon_index.pop(aid, None)
+                entry = manifest.get(aid)
+                if entry is None:
+                    continue
+                if remove_files:
+                    file_name = entry.get("file", "")
+                    if file_name and "/" not in file_name and "\\" not in file_name:
+                        file_path = self._icon_files_dir / file_name
+                        if file_path.is_file():
+                            try:
+                                file_path.unlink()
+                            except OSError:
+                                pass
+                    manifest.pop(aid, None)
+                    changed = True
+                else:
+                    entry["version"] = ""
+                    changed = True
+            if changed:
+                try:
+                    self._save_icon_manifest(manifest)
+                except OSError:
+                    pass
+
+    def _sync_missing_icons_locked(self, manifest: dict[str, dict[str, str]], requested_id: str) -> None:
+        batch: list[list[str]] = []
+        expected_map: dict[str, tuple[str, dict[str, str]]] = {}
+        for aid, meta in self._icon_index.items():
+            ext = meta.get("ext", "").lower()
+            if ext not in ICON_MEDIA_TYPES:
+                continue
+            cached = manifest.get(aid)
+            cached_ok = (
+                cached is not None
+                and cached.get("file") == f"{aid}{ext}"
+                and (self._icon_files_dir / f"{aid}{ext}").is_file()
+                and (not meta.get("version") or cached.get("version") == meta.get("version"))
+            )
+            if not cached_ok or aid == requested_id:
+                arcname = f"{aid}{ext}"
+                batch.append([aid, meta["rel"], arcname])
+                expected_map[arcname] = (aid, meta)
+
+        if not batch:
+            return
+
+        payload = json.dumps(batch, ensure_ascii=False).encode("utf-8")
+        remote_cmd = build_icon_tar_script(self._config.board.apps_dir)
+        # 优先复用当前活跃 USB 链路，无需走局域网探测
+        preferred = self._last_active_host if (self._last_active_host and is_usb_host(self._last_active_host)) else None
+        active_host, proc = self.run_ssh(remote_cmd, stdin_bytes=payload, timeout_s=30, host=preferred)
+        self._last_active_host = active_host
+        if not proc.stdout:
+            return
+
+        self._icon_files_dir.mkdir(parents=True, exist_ok=True)
+        updated = False
+        try:
+            with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:gz") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile() or member.size <= 0 or member.size > MAX_ICON_FILE_BYTES:
+                        continue
+                    target = expected_map.get(member.name)
+                    if target is None:
+                        continue
+                    aid, meta = target
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    data = extracted.read(MAX_ICON_FILE_BYTES + 1)
+                    if not data or len(data) > MAX_ICON_FILE_BYTES:
+                        continue
+                    dest = self._icon_files_dir / member.name
+                    tmp_dest = dest.with_suffix(dest.suffix + ".tmp")
+                    tmp_dest.write_bytes(data)
+                    os.replace(tmp_dest, dest)
+                    manifest[aid] = {
+                        "rel": meta["rel"],
+                        "ext": meta["ext"],
+                        "type": meta["type"],
+                        "version": meta.get("version", ""),
+                        "file": member.name,
+                    }
+                    updated = True
+        except tarfile.TarError as exc:
+            raise BoardCommandError(f"解析板端图标压缩包失败: {exc}") from exc
+
+        if updated:
+            self._save_icon_manifest(manifest)
+
+    def get_app_icon(self, app_id: str) -> tuple[bytes, str, str]:
+        """读取应用图标（本地磁盘缓存优先，缺失/过期时经单条 USB SSH 增量打包同步）。"""
+        clean_id = validate_app_id(app_id)
+        with self._icon_sync_lock:
+            manifest = self._load_icon_manifest()
+            desired = self._icon_index.get(clean_id)
+            cached_entry = manifest.get(clean_id)
+            cached_hit = self._read_cached_icon(cached_entry)
+
+            # 命中且未过期（或板端当前未刷新索引/离线时直接回退本地缓存）
+            if cached_hit is not None:
+                if desired is None or not desired.get("version") or cached_entry.get("version") == desired.get("version"):
+                    return cached_hit
+
+            need_index_refresh = desired is None
+
+        if need_index_refresh:
+            apps_snap = self.list_apps()
+            if not apps_snap.get("online"):
+                with self._icon_sync_lock:
+                    cached_hit = self._read_cached_icon(self._load_icon_manifest().get(clean_id))
+                    if cached_hit is not None:
+                        return cached_hit
+                raise FileNotFoundError(f"板端离线且本地无缓存图标: {clean_id}")
+
+        with self._icon_sync_lock:
+            manifest = self._load_icon_manifest()
+            desired = self._icon_index.get(clean_id)
+            cached_entry = manifest.get(clean_id)
+            cached_hit = self._read_cached_icon(cached_entry)
+            if desired is None:
+                if cached_hit is not None:
+                    return cached_hit
+                raise FileNotFoundError(f"应用未配置图标: {clean_id}")
+            if cached_hit is not None and (not desired.get("version") or cached_entry.get("version") == desired.get("version")):
+                return cached_hit
+
+            try:
+                self._sync_missing_icons_locked(manifest, clean_id)
+            except BoardError:
+                if cached_hit is not None:
+                    return cached_hit
+                raise
+
+            fresh = self._read_cached_icon(manifest.get(clean_id))
+            if fresh is not None:
+                return fresh
+            if cached_hit is not None:
+                return cached_hit
+            raise FileNotFoundError(f"板端未找到应用图标文件: {clean_id}")
 
     def launch_app(self, app_id: str) -> dict[str, Any]:
         """通过 maix.app.switch_app 切换并拉起指定应用。"""
@@ -649,6 +986,7 @@ class BoardSSHManager:
 
         remote_cmd = build_deploy_remote_script(self._config.board.apps_dir, telemetry_url)
         self.run_ssh(remote_cmd, stdin_bytes=archive_bytes, timeout_s=60, host=active_host)
+        self._invalidate_cached_icons(["pinea_deck"], remove_files=False)
 
         launched = False
         if launch:
@@ -719,6 +1057,7 @@ class BoardSSHManager:
             "python3 -c 'import os; os.sync()' 2>/dev/null || sync"
         )
         self.run_ssh(remote_cmd, host=active_host)
+        self._invalidate_cached_icons([clean_id], remove_files=True)
         return {
             "ok": True,
             "app_id": clean_id,
@@ -764,6 +1103,7 @@ class BoardSSHManager:
             "python3 -c 'import os; os.sync()' 2>/dev/null || sync"
         )
         self.run_ssh(remote_cmd, host=active_host)
+        self._invalidate_cached_icons(removable_ids, remove_files=True)
         return {
             "ok": True,
             "removed": removable_ids,
@@ -802,6 +1142,7 @@ class BoardSSHManager:
                 f"外部项目 {project_id} 部署失败 (exit={proc.returncode}): {combined or '无输出'}"
             )
 
+        self._invalidate_cached_icons([project_id], remove_files=False)
         return {
             "ok": True,
             "project_id": project_id,

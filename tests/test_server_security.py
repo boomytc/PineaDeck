@@ -128,6 +128,13 @@ class StubBoardManager:
             raise PermissionError("预装应用禁止卸载")
         return {"ok": True, "app_id": app_id, "message": "removed"}
 
+    def get_app_icon(self, app_id: str) -> tuple[bytes, str, str]:
+        if app_id == "bad!":
+            raise ValueError("非法应用 ID")
+        if app_id == "missing_icon":
+            raise FileNotFoundError("应用未配置图标")
+        return b"\x89PNG\r\n\x1a\nICON", "image/png", 'W/"1000:12"'
+
     def cleanup_all_custom_apps(self) -> dict[str, Any]:
         return {"ok": True, "removed": ["pinea_deck"], "message": "cleaned"}
 
@@ -203,6 +210,7 @@ def test_telemetry_open_to_usb_and_lan_clients() -> None:
     [
         ("GET", "/api/board/status"),
         ("GET", "/api/board/apps"),
+        ("GET", "/api/board/apps/pinea_deck/icon"),
         ("POST", "/api/board/apps/pinea_deck/launch"),
         ("POST", "/api/board/apps/stop"),
         ("POST", "/api/board/deploy/pinea_deck"),
@@ -279,6 +287,15 @@ def test_board_routes_allow_loopback_and_map_domain_errors() -> None:
 
     assert client.get("/api/board/status", headers=headers).status_code == 200
     assert client.get("/api/board/apps", headers=headers).status_code == 200
+    icon_resp = client.get("/api/board/apps/pinea_deck/icon", headers=headers)
+    assert icon_resp.status_code == 200
+    assert icon_resp.headers["content-type"] == "image/png"
+    assert icon_resp.headers["x-content-type-options"] == "nosniff"
+    etag = icon_resp.headers["etag"]
+    not_mod = client.get("/api/board/apps/pinea_deck/icon", headers={**headers, "if-none-match": etag})
+    assert not_mod.status_code == 304
+    assert client.get("/api/board/apps/missing_icon/icon", headers=headers).status_code == 404
+    assert client.get("/api/board/apps/bad!/icon", headers=headers).status_code == 400
     assert client.post("/api/board/apps/pinea_deck/launch", headers=headers).status_code == 200
     assert client.post("/api/board/apps/stop", headers=headers).status_code == 200
     deploy_resp = client.post("/api/board/deploy/pinea_deck", json={"launch": False}, headers=headers)

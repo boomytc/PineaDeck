@@ -14,7 +14,9 @@ from pinea_deck.board_ssh import (
     BoardCommandError,
     BoardConnectionError,
     BoardSSHManager,
+    build_apps_probe_script,
     build_deploy_remote_script,
+    build_icon_tar_script,
     build_status_probe_script,
     build_stop_foreground_script,
     create_board_archive,
@@ -25,8 +27,10 @@ from pinea_deck.board_ssh import (
     parse_df_output,
     parse_foreground_app,
     parse_free_output,
+    parse_icon_stats,
     prioritize_hosts,
     validate_app_id,
+    validate_icon_relpath,
 )
 from pinea_deck.config import AppConfig, BoardConfig, ExternalProjectConfig
 
@@ -412,4 +416,134 @@ def test_parse_foreground_app_with_ps_eo_output() -> None:
 def test_parse_app_info_corrupt_raises_board_command_error() -> None:
     with pytest.raises(BoardCommandError, match="app.info"):
         parse_app_info("not_a_section_header = broken\n")
+
+
+def test_icon_relpath_validation_stats_and_inline_scripts_compile() -> None:
+    assert validate_icon_relpath("icon.png") == ("icon.png", "image")
+    assert validate_icon_relpath("assets/app_store.json") == ("assets/app_store.json", "lottie")
+    assert validate_icon_relpath("assets\\camera.PNG") == ("assets/camera.PNG", "image")
+    assert validate_icon_relpath("../etc/passwd.png") == ("", "none")
+    assert validate_icon_relpath("/etc/icon.png") == ("", "none")
+    assert validate_icon_relpath("main.py") == ("", "none")
+    assert validate_icon_relpath("") == ("", "none")
+
+    stats = parse_icon_stats(
+        "pinea_deck\ticon.png\t1700000000:2048\n"
+        "app_store\tassets/app_store.json\t1700000001:6450\n"
+        "bad_id!\ticon.png\t1:2\n"
+        "evil\t../../a.png\t1:2\n"
+    )
+    assert stats == {
+        "pinea_deck": ("icon.png", "1700000000:2048"),
+        "app_store": ("assets/app_store.json", "1700000001:6450"),
+    }
+
+    for label, script in (
+        ("apps_probe", build_apps_probe_script("/maixapp/apps")),
+        ("icon_tar", build_icon_tar_script("/maixapp/apps")),
+    ):
+        snippets = _extract_python_c_snippets(script)
+        assert snippets, f"{label} 应包含内联 python3 -c 脚本"
+        for idx, snippet in enumerate(snippets):
+            compile(snippet, f"<{label}-inline-{idx}>", "exec")
+
+
+def test_icon_batch_tar_sync_local_cache_offline_hit_and_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample_info = """
+[basic]
+version = 1
+
+[pinea_deck]
+id = pinea_deck
+name = Pinea Deck
+author = PineaDeck
+icon = icon.png
+
+[app_store]
+id = app_store
+name = App Store
+author = Sipeed Ltd
+icon = assets/app_store.json
+
+[modelbest_update]
+id = modelbest_update
+name = ModelBest Update
+author = ModelBest
+"""
+    sample_stats = (
+        "pinea_deck\ticon.png\t1000:12\n"
+        "app_store\tassets/app_store.json\t2000:22\n"
+    )
+    png_bytes = b"\x89PNG\r\n\x1a\nFAKE"
+    lottie_bytes = b'{"v":"5.5","layers":[]}'
+
+    def _make_tar(files: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, content in files.items():
+                info = tarfile.TarInfo(name=name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+        return buf.getvalue()
+
+    cfg = AppConfig(board=BoardConfig(hosts=["10.79.64.1", "192.168.1.9"]), product_root=tmp_path)
+    manager = BoardSSHManager(cfg, product_root=tmp_path)
+
+    ssh_calls: list[tuple[str, str | None]] = []
+
+    def fake_run_ssh(cmd: str, **kwargs: object) -> tuple[str, subprocess.CompletedProcess[bytes]]:
+        ssh_calls.append((cmd, kwargs.get("host") if isinstance(kwargs.get("host"), str) else None))
+        if "===APPINFO===" in cmd:
+            out = (
+                "===FG===\n  712 python3 /maixapp/apps/pinea_deck/main.py\n"
+                "===APPINFO===\n" + sample_info + "\n===ICONSTAT===\n" + sample_stats
+            )
+            return "10.79.64.1", subprocess.CompletedProcess([], 0, out.encode("utf-8"), b"")
+        if "tarfile.open" in cmd:
+            tar_bytes = _make_tar({"pinea_deck.png": png_bytes, "app_store.json": lottie_bytes})
+            return "10.79.64.1", subprocess.CompletedProcess([], 0, tar_bytes, b"")
+        return "10.79.64.1", subprocess.CompletedProcess([], 0, b"", b"")
+
+    monkeypatch.setattr(manager, "run_ssh", fake_run_ssh)
+
+    apps = manager.list_apps()
+    assert apps["online"] is True
+    deck_item = apps["groups"]["custom"][0]
+    store_item = apps["groups"]["sipeed"][0]
+    upd_item = apps["groups"]["modelbest"][0]
+    assert deck_item["icon_type"] == "image" and deck_item["icon_url"] == "/api/board/apps/pinea_deck/icon?v=1000:12"
+    assert store_item["icon_type"] == "lottie" and store_item["icon_url"] == "/api/board/apps/app_store/icon?v=2000:22"
+    assert upd_item["icon_type"] == "none" and upd_item["icon_url"] == ""
+    assert len(ssh_calls) == 1
+
+    # 首次读取任一图标触发单条 USB SSH 批量同步全部 2 个图标
+    d1, mt1, etag1 = manager.get_app_icon("pinea_deck")
+    assert d1 == png_bytes and mt1 == "image/png" and etag1 == 'W/"1000:12"'
+    assert len(ssh_calls) == 2
+    assert ssh_calls[1][1] == "10.79.64.1"
+
+    # 第二个图标直接命中本地磁盘缓存（零新增 SSH）
+    d2, mt2, etag2 = manager.get_app_icon("app_store")
+    assert d2 == lottie_bytes and mt2.startswith("application/json") and etag2 == 'W/"2000:22"'
+    assert len(ssh_calls) == 2
+
+    # 无图标应用抛出 FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        manager.get_app_icon("modelbest_update")
+
+    # 板端完全离线时，重启新实例依然能命中本地磁盘缓存
+    offline_mgr = BoardSSHManager(cfg, product_root=tmp_path)
+    monkeypatch.setattr(
+        offline_mgr,
+        "run_ssh",
+        lambda *_a, **_kw: (_ for _ in ()).throw(BoardConnectionError("offline")),
+    )
+    off_data, off_mt, _ = offline_mgr.get_app_icon("pinea_deck")
+    assert off_data == png_bytes and off_mt == "image/png"
+
+    # 卸载移除缓存文件后不再命中
+    manager._invalidate_cached_icons(["pinea_deck"], remove_files=True)
+    assert not (tmp_path / "storage" / "icon_cache" / "files" / "pinea_deck.png").exists()
 

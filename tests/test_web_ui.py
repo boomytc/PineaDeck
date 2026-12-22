@@ -118,9 +118,15 @@ def test_index_and_static_assets_served() -> None:
         assert '<meta name="color-scheme" content="dark">' in html
         assert "data:image/svg+xml" in html
         assert 'href="/static/styles.css"' in html
+        assert 'src="/static/vendor/lottie_light_canvas.min.js"' in html
         assert 'src="/static/qr.js"' in html
         assert 'src="/static/app.js"' in html
+        assert html.index("/static/vendor/lottie_light_canvas.min.js") < html.index("/static/app.js")
         assert html.index("/static/qr.js") < html.index("/static/app.js")
+
+        lottie_res = client.get("/static/vendor/lottie_light_canvas.min.js")
+        assert lottie_res.status_code == 200
+        assert "javascript" in lottie_res.headers["content-type"]
 
         css_res = client.get("/static/styles.css")
         assert css_res.status_code == 200
@@ -166,6 +172,8 @@ def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
         "btn-open-pairing",
         "btn-open-shortcuts",
         "board-health-card",
+        "board-fg-icon",
+        "board-fg-app-text",
         "btn-stop-fg",
         "board-offline-banner",
         "btn-offline-retry",
