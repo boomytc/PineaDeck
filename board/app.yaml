@@ -1,0 +1,8 @@
+id: pinea_deck
+name: Pinea Deck
+name[zh]: Pinea Deck 副屏
+version: 0.1.0
+author: PineaDeck
+icon: icon.png
+desc: Dark frosted Bento desktop telemetry deck and clock
+desc[zh]: 深色 Bento 桌面性能副屏与时钟
