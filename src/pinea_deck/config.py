@@ -77,8 +77,11 @@ class TelemetryConfig:
 @dataclass
 class BoardConfig:
     hosts: list[str] = field(default_factory=lambda: ["10.79.64.1"])
+    port: int = 22
     user: str = "root"
+    auth_mode: str = "key"
     ssh_key_path: str = ""
+    password: str = ""
     connect_timeout_s: int = 4
     apps_dir: str = "/maixapp/apps"
     preinstalled_authors: list[str] = field(default_factory=lambda: list(DEFAULT_PREINSTALLED_AUTHORS))
@@ -223,6 +226,14 @@ def _apply_env_overrides(cfg: AppConfig) -> AppConfig:
         parsed_hosts = [item.strip() for item in hosts_raw.split(",") if item.strip()]
         if parsed_hosts:
             cfg.board.hosts = parsed_hosts
+    if board_port_raw := env.get("PINEA_DECK_BOARD_PORT", "").strip():
+        try:
+            parsed_port = int(board_port_raw)
+        except ValueError as exc:
+            raise ValueError(f"无效环境变量 PINEA_DECK_BOARD_PORT: {board_port_raw!r}") from exc
+        if not (1 <= parsed_port <= 65535):
+            raise ValueError(f"环境变量 PINEA_DECK_BOARD_PORT 超出合法范围 (1-65535): {parsed_port}")
+        cfg.board.port = parsed_port
     if board_user := env.get("PINEA_DECK_BOARD_USER", "").strip():
         cfg.board.user = board_user
     if ssh_key_path := env.get("PINEA_DECK_SSH_KEY_PATH", "").strip():
@@ -281,10 +292,17 @@ def load_config(
             telemetry_raw.get("preferred_nic_prefixes"), list(DEFAULT_PREFERRED_NIC_PREFIXES)
         ),
     )
+    raw_port = int(board_raw.get("port", 22))
+    clean_port = raw_port if 1 <= raw_port <= 65535 else 22
+    raw_auth_mode = str(board_raw.get("auth_mode", "key")).strip().lower()
+    clean_auth_mode = raw_auth_mode if raw_auth_mode in {"key", "password"} else "key"
     board_cfg = BoardConfig(
         hosts=_as_str_list(board_raw.get("hosts"), ["10.79.64.1"]),
+        port=clean_port,
         user=str(board_raw.get("user", "root")).strip() or "root",
+        auth_mode=clean_auth_mode,
         ssh_key_path=str(board_raw.get("ssh_key_path", "")).strip(),
+        password="",
         connect_timeout_s=max(1, int(board_raw.get("connect_timeout_s", 4))),
         apps_dir=str(board_raw.get("apps_dir", "/maixapp/apps")).strip() or "/maixapp/apps",
         preinstalled_authors=_as_str_list(
@@ -313,3 +331,29 @@ def load_config(
         product_root=root,
     )
     return _apply_env_overrides(cfg)
+
+
+def save_local_board_config(product_root: Path, board_cfg: BoardConfig) -> Path:
+    """将板端非密连接参数原子写入 `config.local.yaml`（严禁落盘明文密码）。"""
+    local_path = product_root.resolve() / "config.local.yaml"
+    existing = _load_yaml_dict(local_path)
+    board_section = dict(existing.get("board")) if isinstance(existing.get("board"), dict) else {}
+    board_section["hosts"] = list(board_cfg.hosts)
+    board_section["port"] = int(board_cfg.port)
+    board_section["user"] = str(board_cfg.user)
+    board_section["auth_mode"] = str(board_cfg.auth_mode)
+    board_section["ssh_key_path"] = str(board_cfg.ssh_key_path)
+    board_section.pop("password", None)
+    existing["board"] = board_section
+
+    tmp_path = local_path.with_suffix(".yaml.tmp")
+    tmp_path.write_text(
+        yaml.safe_dump(existing, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp_path, local_path)
+    return local_path

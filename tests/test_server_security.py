@@ -163,6 +163,53 @@ class StubBoardManager:
             "message": "order reset",
         }
 
+    def get_connection_config(self) -> dict[str, Any]:
+        return {
+            "hosts": ["10.79.64.1", "192.168.1.88"],
+            "lan_host": "192.168.1.88",
+            "usb_first": True,
+            "port": 22,
+            "user": "root",
+            "auth_mode": "key",
+            "ssh_key_path": "",
+            "has_password": False,
+            "active_host": "10.79.64.1",
+            "link_type": "usb",
+            "local_public_keys": [],
+        }
+
+    def test_connection(self, **kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("host") == "-evil":
+            raise ValueError("非法设备地址")
+        return {
+            "ok": True,
+            "active_host": kwargs.get("host") or "10.79.64.1",
+            "link_type": "wifi",
+            "port": kwargs.get("port", 22),
+            "user": kwargs.get("user", "root"),
+            "auth_mode": kwargs.get("auth_mode", "key"),
+            "hostname": "maixcam2",
+            "latency_ms": 18,
+            "message": "连接成功",
+        }
+
+    def update_connection(self, **kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("host") == "-evil":
+            raise ValueError("非法设备地址")
+        return {
+            "ok": True,
+            "hosts": ["10.79.64.1", kwargs.get("host") or "192.168.1.88"],
+            "lan_host": kwargs.get("host") or "192.168.1.88",
+            "usb_first": bool(kwargs.get("usb_first", True)),
+            "port": kwargs.get("port", 22),
+            "user": kwargs.get("user", "root"),
+            "auth_mode": kwargs.get("auth_mode", "key"),
+            "ssh_key_path": kwargs.get("ssh_key_path", ""),
+            "has_password": bool(kwargs.get("password")),
+            "key_installed": False,
+            "message": "连接配置已保存",
+        }
+
 
 def _build_client(client_host: str, base_url: str = "http://127.0.0.1:8895") -> TestClient:
     app = create_app(
@@ -229,6 +276,9 @@ def test_telemetry_open_to_usb_and_lan_clients() -> None:
     ("method", "path"),
     [
         ("GET", "/api/board/status"),
+        ("GET", "/api/board/connection"),
+        ("POST", "/api/board/connection/test"),
+        ("PUT", "/api/board/connection"),
         ("GET", "/api/board/apps"),
         ("GET", "/api/board/apps/pinea_deck/icon"),
         ("POST", "/api/board/apps/pinea_deck/launch"),
@@ -308,6 +358,25 @@ def test_board_routes_allow_loopback_and_map_domain_errors() -> None:
     headers = {"origin": "http://127.0.0.1:8895"}
 
     assert client.get("/api/board/status", headers=headers).status_code == 200
+    conn_get = client.get("/api/board/connection", headers=headers)
+    assert conn_get.status_code == 200
+    assert "password" not in conn_get.json()
+    conn_test = client.post(
+        "/api/board/connection/test",
+        json={"host": "192.168.1.88", "port": 22, "user": "root", "auth_mode": "key"},
+        headers=headers,
+    )
+    assert conn_test.status_code == 200
+    assert conn_test.json()["ok"] is True
+    conn_put = client.put(
+        "/api/board/connection",
+        json={"host": "192.168.1.88", "port": 2222, "user": "root", "auth_mode": "key"},
+        headers=headers,
+    )
+    assert conn_put.status_code == 200
+    assert conn_put.json()["port"] == 2222
+    assert client.post("/api/board/connection/test", json={"host": "-evil"}, headers=headers).status_code == 400
+    assert client.put("/api/board/connection", json={"port": 70000}, headers=headers).status_code == 422
     assert client.get("/api/board/apps", headers=headers).status_code == 200
     icon_resp = client.get("/api/board/apps/pinea_deck/icon", headers=headers)
     assert icon_resp.status_code == 200

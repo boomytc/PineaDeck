@@ -115,7 +115,8 @@ def test_index_and_static_assets_served() -> None:
         assert "text/html" in index_res.headers["content-type"]
         html = index_res.text
         assert "Pinea Deck" in html
-        assert '<meta name="color-scheme" content="dark">' in html
+        assert '<meta name="color-scheme" content="dark light">' in html
+        assert '<html lang="zh-CN" class="dark">' in html
         assert "data:image/svg+xml" in html
         assert 'href="/static/styles.css"' in html
         assert 'src="/static/vendor/lottie_light_canvas.min.js"' in html
@@ -132,9 +133,9 @@ def test_index_and_static_assets_served() -> None:
         assert css_res.status_code == 200
         assert "text/css" in css_res.headers["content-type"]
         assert "color-scheme: dark;" in css_res.text
-        assert "#0D1017" in css_res.text
-        assert "#171C26" in css_res.text
-        assert "#262E3D" in css_res.text
+        assert "#111216" in css_res.text
+        assert "#1a1b21" in css_res.text
+        assert "#f4f5f7" in css_res.text
 
         qr_res = client.get("/static/qr.js")
         assert qr_res.status_code == 200
@@ -151,9 +152,11 @@ def test_index_and_static_assets_served() -> None:
 def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
 
-    # 原生 <dialog> 确认弹窗、配对码弹窗、快捷键弹窗及语义守卫
+    # 原生 <dialog> 确认弹窗、设备连接弹窗、配对码弹窗、活动记录弹窗、快捷键弹窗及语义守卫
     assert '<dialog id="confirm-dialog"' in html
+    assert '<dialog id="connection-dialog"' in html
     assert '<dialog id="pairing-dialog"' in html
+    assert '<dialog id="activity-dialog"' in html
     assert '<dialog id="shortcut-dialog"' in html
     assert '<form method="dialog"' in html
     assert '<h2 id="confirm-title"' in html
@@ -163,30 +166,41 @@ def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
     assert 'role="dialog"' not in html
     assert "aria-modal" not in html
 
-    # 顶栏电源、健康卡片、遥测预览、双栏 Command Deck、投屏微交互与三分组应用管理台核心元素
+    # 极简顶栏、层递状态带、双栏舞台、按需弹窗与滑动 Tab 导航核心元素
     required_ids = [
+        "app-shell",
         "board-conn-badge",
+        "btn-mirror-toggle",
+        "btn-deploy-menu",
+        "deploy-menu",
+        "btn-deploy-deck",
+        "external-projects-bar",
+        "btn-theme-toggle",
+        "btn-more-menu",
+        "more-menu",
+        "btn-open-connection",
+        "btn-open-pairing",
         "btn-refresh",
+        "btn-open-activity",
+        "btn-open-shortcuts",
         "btn-reboot",
         "btn-poweroff",
-        "btn-open-pairing",
-        "btn-open-shortcuts",
-        "board-health-card",
+        "btn-cleanup-custom",
         "board-fg-icon",
         "board-fg-app-text",
         "btn-stop-fg",
+        "btn-telemetry-summary",
+        "telemetry-drawer",
         "board-offline-banner",
+        "btn-offline-connect",
         "btn-offline-retry",
         "board-cmm-bar",
         "board-busy-badge",
-        "telemetry-card",
         "tele-cpu-cores",
         "endpoint-usb",
         "endpoint-lan",
         "command-deck",
-        "btn-deploy-deck",
-        "external-projects-bar",
-        "btn-cleanup-custom",
+        "tab-indicator",
         "tab-custom",
         "tab-modelbest",
         "tab-sipeed",
@@ -210,35 +224,47 @@ def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
         "log-drawer",
         "toast-region",
         "mirror-section",
-        "mirror-panel-body",
         "mirror-stage-wrap",
         "mirror-canvas",
         "mirror-fx-canvas",
         "mirror-switch-banner",
-        "btn-mirror-toggle",
         "btn-mirror-snapshot",
-        "btn-mirror-zoom-1x",
-        "btn-mirror-zoom-15x",
+        "btn-mirror-zoom-toggle",
         "btn-mirror-fullscreen",
         "btn-mirror-home",
         "chk-mirror-auto-open",
         "btn-func-short",
         "btn-func-long",
+        "connection-dialog",
+        "conn-host",
+        "conn-port",
+        "conn-user",
+        "conn-password",
+        "btn-conn-test",
+        "btn-conn-save",
         "pairing-dialog",
         "pairing-qr-canvas",
         "btn-pairing-usb",
         "btn-pairing-lan",
+        "activity-dialog",
         "shortcut-dialog",
     ]
     for element_id in required_ids:
         assert f'id="{element_id}"' in html, f"页面缺少必要元素 id={element_id}"
 
-    # 默认激活自建应用分组，其余分组面板与远程屏幕默认隐藏（零常驻开销）
+    # 默认激活自建分组；其余面板、远程屏幕与下拉菜单默认隐藏（零常驻开销与零噪音）
     assert re.search(r'id="tab-custom"[^>]*aria-selected="true"', html)
     assert re.search(r'id="panel-modelbest"[^>]*hidden', html)
     assert re.search(r'id="panel-sipeed"[^>]*hidden', html)
     assert re.search(r'id="panel-desktop"[^>]*hidden', html)
-    assert re.search(r'id="mirror-panel-body"[^>]*hidden', html)
+    assert re.search(r'id="mirror-section"[^>]*hidden', html)
+    assert re.search(r'id="deploy-menu"[^>]*hidden', html)
+    assert re.search(r'id="more-menu"[^>]*hidden', html)
+    assert 'data-open="false"' in html
+
+    # 去工程师腔与去冗余文案守卫
+    for noisy_copy in ("零常驻开销", "/maixapp/modelbest/run/busy", "HARDWARE DECK", "只读保护"):
+        assert noisy_copy not in html, f"页面不应包含冗余或内部技术文案: {noisy_copy}"
 
     # 禁止外部 CDN 资源链接（独立离线可用）
     assert not re.search(r'<(?:script|link)[^>]+(?:src|href)=["\']https?://', html, re.IGNORECASE)
@@ -270,6 +296,8 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
     required_endpoints = [
         "/api/telemetry",
         "/api/board/status",
+        "/api/board/connection",
+        "/api/board/connection/test",
         "/api/board/apps",
         "/api/board/apps/stop",
         "/api/board/apps/order",
@@ -285,11 +313,11 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
     for endpoint in required_endpoints:
         assert endpoint in js, f"app.js 缺少后端接口对接: {endpoint}"
 
-    # 仅 removable === true 的自建应用允许卸载，其余显示只读保护
+    # 仅 removable === true 的自建应用才渲染删除入口（组件替代重复的「只读保护」文案）
     assert "app.removable === true" in js
-    assert "只读保护" in js
+    assert "只读保护" not in js
     # 高风险操作必须经由原生 <dialog> 二次确认
-    assert js.count("requestConfirmation(") >= 3
+    assert js.count("requestConfirmation(") >= 4
     assert "dialog.showModal()" in js
 
     # 回归防线：replaceChildren(frag) 会清空 frag，必须检查 bar.childElementCount
@@ -305,7 +333,7 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
     assert "appsStaleOffline" in js
     assert "await refreshBoardApps();" in js
 
-    # 交互体验关键契约：双向闭环、触控叠层、两段长按与离线配对码
+    # 交互体验关键契约：双向闭环、滑动 Tab 指示器、FLIP 重排、首屏 3x2 框架与双主题
     for marker in (
         "waitForForegroundConvergence",
         "mirror-fx-canvas",
@@ -314,8 +342,11 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
         "is-mirror-zoomed",
         "is-armed",
         "is-holding",
-        "desktop-fold-divider",
+        "positionTabIndicator",
+        "animateDesktopFlip",
+        "desktop-first-screen",
         "desktop_index",
+        "applyTheme",
     ):
         assert marker in js, f"app.js 缺少交互升级关键标识: {marker}"
 

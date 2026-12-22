@@ -1,489 +1,456 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <title>Pinea Deck · 副屏与板端管控台</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect width='28' height='28' rx='6' fill='%230D1017'/%3E%3Crect x='3' y='3' width='9.5' height='9.5' rx='2.2' fill='%2338BDF8' fill-opacity='0.28' stroke='%2338BDF8' stroke-width='1.5'/%3E%3Crect x='15.5' y='3' width='9.5' height='9.5' rx='2.2' fill='%2334D399' fill-opacity='0.28' stroke='%2334D399' stroke-width='1.5'/%3E%3Crect x='3' y='15.5' width='9.5' height='9.5' rx='2.2' fill='%23171C26' stroke='%23364359' stroke-width='1.5'/%3E%3Crect x='15.5' y='15.5' width='9.5' height='9.5' rx='2.2' fill='%23FBBF24' fill-opacity='0.24' stroke='%23FBBF24' stroke-width='1.5'/%3E%3C/svg%3E">
+  <meta name="color-scheme" content="dark light">
+  <title>Pinea Deck</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect width='28' height='28' rx='7' fill='%23111216'/%3E%3Crect x='4' y='4' width='8.5' height='8.5' rx='2.2' fill='%237898FF'/%3E%3Crect x='15.5' y='4' width='8.5' height='8.5' rx='2.2' fill='%2334D399' fill-opacity='0.85'/%3E%3Crect x='4' y='15.5' width='8.5' height='8.5' rx='2.2' fill='%2322232A' stroke='%234B5162' stroke-width='1.2'/%3E%3Crect x='15.5' y='15.5' width='8.5' height='8.5' rx='2.2' fill='%23ECEEF2' fill-opacity='0.18'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/vendor/lottie_light_canvas.min.js" defer></script>
   <script src="/static/qr.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <div class="app-shell">
-    <!-- 紧凑顶栏（≤54px） -->
+  <div id="app-shell" class="app-shell">
+    <!-- 极简顶栏：品牌连接态 + 唯一主操作「远程屏幕」 + 部署/更多按需菜单 -->
     <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
-            <rect x="2" y="2" width="10.5" height="10.5" rx="2.5" fill="#38BDF8" fill-opacity="0.22" stroke="#38BDF8" stroke-width="1.6"/>
-            <rect x="15.5" y="2" width="10.5" height="10.5" rx="2.5" fill="#34D399" fill-opacity="0.22" stroke="#34D399" stroke-width="1.6"/>
-            <rect x="2" y="15.5" width="10.5" height="10.5" rx="2.5" fill="#171C26" stroke="#354156" stroke-width="1.6"/>
-            <rect x="15.5" y="15.5" width="10.5" height="10.5" rx="2.5" fill="#FBBF24" fill-opacity="0.18" stroke="#FBBF24" stroke-width="1.6"/>
-          </svg>
-        </span>
-        <div class="brand-copy">
-          <h1 class="brand-title">Pinea Deck</h1>
-          <span class="brand-subtitle">松果 CAM 2.4″ 管控工作台</span>
-        </div>
-      </div>
+      <div class="topbar-inner">
+        <div class="topbar-left">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+                <rect x="2.5" y="2.5" width="8" height="8" rx="2.2" fill="var(--accent)"/>
+                <rect x="13.5" y="2.5" width="8" height="8" rx="2.2" fill="var(--ok)" fill-opacity="0.88"/>
+                <rect x="2.5" y="13.5" width="8" height="8" rx="2.2" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.2"/>
+                <rect x="13.5" y="13.5" width="8" height="8" rx="2.2" fill="var(--fg)" fill-opacity="0.16"/>
+              </svg>
+            </span>
+            <h1 class="brand-title">Pinea Deck</h1>
+          </div>
 
-      <div class="topbar-controls">
-        <div class="status-cluster">
-          <span id="board-conn-badge" class="pill pill-sm pill-muted" data-state="checking">
+          <button type="button" id="board-conn-badge" class="conn-pill" data-state="checking" title="设备连接设置">
             <span class="status-dot" aria-hidden="true"></span>
-            <span id="board-conn-text">检测连接中…</span>
-          </span>
-          <span id="last-sync-text" class="sync-stamp" title="最近一次板端状态刷新时间">--:--:--</span>
-        </div>
-
-        <div class="topbar-utility" role="group" aria-label="配对、刷新与帮助">
-          <button type="button" id="btn-open-pairing" class="btn btn-sm btn-ghost" title="查看板端采集地址与配对二维码">
-            配对码
-          </button>
-          <button type="button" id="btn-refresh" class="btn btn-sm btn-secondary" title="刷新状态与应用列表 (R)">
-            刷新
-          </button>
-          <button type="button" id="btn-open-shortcuts" class="btn btn-sm btn-ghost btn-icon" title="全局快捷键速查 (?)" aria-label="打开快捷键速查表">
-            ?
+            <span id="board-conn-text">连接中</span>
           </button>
         </div>
 
-        <span class="topbar-divider" aria-hidden="true"></span>
+        <div class="topbar-right">
+          <button
+            type="button"
+            id="btn-mirror-toggle"
+            class="btn btn-primary btn-screen-toggle"
+            aria-expanded="false"
+            aria-controls="mirror-section"
+            title="远程屏幕 (M)"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <rect x="1.75" y="2.5" width="12.5" height="9" rx="2" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M5.5 14h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+            <span id="btn-mirror-label">远程屏幕</span>
+          </button>
 
-        <div class="power-actions" role="group" aria-label="安全电源操作">
-          <button type="button" id="btn-reboot" class="btn btn-sm btn-subtle-warn" title="先磁盘同步再安全重启开发板" disabled>
-            安全重启
+          <div class="menu-anchor">
+            <button
+              type="button"
+              id="btn-deploy-menu"
+              class="btn btn-secondary"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-controls="deploy-menu"
+              disabled
+            >
+              <span>部署</span>
+              <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+                <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <div id="deploy-menu" class="popover-menu" role="menu" hidden>
+              <button type="button" id="btn-deploy-deck" class="menu-item" role="menuitem" disabled>
+                <span class="menu-item-main">Pinea Deck 副屏</span>
+                <span class="menu-item-sub">部署并启动</span>
+              </button>
+              <div id="external-projects-bar" class="menu-group-ext" hidden></div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            id="btn-theme-toggle"
+            class="btn btn-ghost btn-icon"
+            title="切换深浅外观"
+            aria-label="切换深浅外观"
+          >
+            <svg id="icon-theme-sun" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M8 1.5v1.4M8 13.1v1.4M1.5 8h1.4M13.1 8h1.4M3.4 3.4l1 1M11.6 11.6l1 1M12.6 3.4l-1 1M4.4 11.6l-1 1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+            </svg>
+            <svg id="icon-theme-moon" viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true" hidden>
+              <path d="M13.2 9.9A5.5 5.5 0 0 1 6.1 2.8a5.5 5.5 0 1 0 7.1 7.1Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+            </svg>
           </button>
-          <button type="button" id="btn-poweroff" class="btn btn-sm btn-subtle-danger" title="先磁盘同步再安全软关机" disabled>
-            软关机
-          </button>
+
+          <div class="menu-anchor">
+            <button
+              type="button"
+              id="btn-more-menu"
+              class="btn btn-ghost btn-icon"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-controls="more-menu"
+              title="更多操作"
+              aria-label="更多操作"
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
+                <circle cx="3.2" cy="8" r="1.25"/>
+                <circle cx="8" cy="8" r="1.25"/>
+                <circle cx="12.8" cy="8" r="1.25"/>
+              </svg>
+            </button>
+            <div id="more-menu" class="popover-menu" role="menu" hidden>
+              <button type="button" id="btn-open-connection" class="menu-item" role="menuitem">
+                <span class="menu-item-main">设备连接</span>
+                <span class="menu-item-kbd">SSH</span>
+              </button>
+              <button type="button" id="btn-open-pairing" class="menu-item" role="menuitem">
+                <span class="menu-item-main">扫码配对</span>
+                <span class="menu-item-kbd">QR</span>
+              </button>
+              <button type="button" id="btn-refresh" class="menu-item" role="menuitem">
+                <span class="menu-item-main">刷新状态</span>
+                <kbd class="menu-item-kbd">R</kbd>
+              </button>
+              <button type="button" id="btn-open-activity" class="menu-item" role="menuitem">
+                <span class="menu-item-main">活动记录</span>
+                <span id="log-count" class="menu-item-kbd">0</span>
+              </button>
+              <button type="button" id="btn-open-shortcuts" class="menu-item" role="menuitem">
+                <span class="menu-item-main">快捷键</span>
+                <kbd class="menu-item-kbd">?</kbd>
+              </button>
+              <div class="menu-sep" role="separator"></div>
+              <button type="button" id="btn-reboot" class="menu-item menu-item-warn" role="menuitem" disabled>
+                <span class="menu-item-main">重启设备</span>
+              </button>
+              <button type="button" id="btn-poweroff" class="menu-item menu-item-danger" role="menuitem" disabled>
+                <span class="menu-item-main">安全关机</span>
+              </button>
+              <button type="button" id="btn-cleanup-custom" class="menu-item menu-item-danger" role="menuitem" disabled>
+                <span class="menu-item-main">清理自建应用</span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </header>
 
-    <main class="main-content">
-      <!-- 紧凑双列遥测带（目标总高 ≤175px，消除空洞与截断） -->
-      <section class="overview-grid" aria-label="板端与本机实时状态总览">
-        <!-- 松果 CAM 健康卡片 -->
-        <article id="board-health-card" class="surface-card overview-card health-card" aria-labelledby="board-health-heading">
-          <div class="card-header">
-            <div class="card-heading-group">
-              <h2 id="board-health-heading" class="card-title">松果 CAM</h2>
-              <span id="board-host-tag" class="meta-chip mono-text">未连接</span>
-            </div>
-            <div class="card-header-actions">
-              <span class="fg-indicator">
-                <span class="fg-label">前台</span>
-                <button type="button" id="board-fg-app" class="fg-app-btn mono-pill" title="点击定位当前前台应用卡片">
-                  <span id="board-fg-icon" class="fg-app-icon" aria-hidden="true" hidden></span>
-                  <span id="board-fg-app-text">--</span>
-                </button>
-              </span>
-              <button type="button" id="btn-stop-fg" class="btn btn-xs btn-secondary" disabled>
-                回桌面
-              </button>
-            </div>
-          </div>
-
-          <div id="board-offline-banner" class="alert-banner alert-danger" hidden role="status">
-            <div class="alert-body">
-              <strong class="alert-title">板端当前离线</strong>
-              <span id="board-offline-reason" class="alert-text">无法通过 SSH 连接开发板，请检查 USB 线缆或局域网供电状态。</span>
-            </div>
-            <button type="button" id="btn-offline-retry" class="btn btn-xs btn-secondary alert-retry-btn">
-              立即重试
+    <!-- 单行层递状态带：默认极简摘要，点击平滑展开遥测明细 -->
+    <section id="status-strip-section" class="status-strip-section" aria-label="实时状态摘要">
+      <div class="status-strip-inner">
+        <div class="status-strip-bar">
+          <div class="strip-group strip-group-fg">
+            <button type="button" id="board-fg-app" class="fg-chip" title="定位当前应用">
+              <span id="board-fg-icon" class="fg-app-icon" aria-hidden="true" hidden></span>
+              <span id="board-fg-app-text" class="fg-chip-text">--</span>
+            </button>
+            <button type="button" id="btn-stop-fg" class="btn btn-xs btn-ghost" hidden disabled title="返回板端桌面">
+              回桌面
             </button>
           </div>
 
-          <div class="bento-quad">
-            <div class="bento-tile">
-              <div class="tile-top">
-                <span class="tile-label">OS 内存</span>
-                <span id="board-os-mem-pct" class="tile-value tone-neutral">--%</span>
-              </div>
-              <div class="meter-track" aria-hidden="true">
-                <div id="board-os-mem-bar" class="meter-fill" style="width: 0%"></div>
-              </div>
-              <div class="tile-foot">
-                <span id="board-os-mem-detail" class="tile-sub">-- / -- MB</span>
-                <span id="board-os-mem-avail" class="tile-sub">可用 -- MB</span>
-              </div>
-            </div>
+          <button
+            type="button"
+            id="btn-telemetry-summary"
+            class="strip-metrics-trigger"
+            aria-expanded="false"
+            aria-controls="telemetry-drawer"
+            title="展开或收起设备与本机详细指标"
+          >
+            <span class="strip-metric">
+              <span class="strip-label">温度</span>
+              <span id="strip-temp" class="strip-val">--</span>
+            </span>
+            <span class="strip-dot" aria-hidden="true"></span>
+            <span class="strip-metric">
+              <span class="strip-label">内存</span>
+              <span id="strip-board-mem" class="strip-val">--</span>
+            </span>
+            <span class="strip-dot" aria-hidden="true"></span>
+            <span class="strip-metric">
+              <span class="strip-label">CMM</span>
+              <span id="strip-cmm" class="strip-val">--</span>
+            </span>
+            <span class="strip-divider strip-divider-inline" aria-hidden="true"></span>
+            <span class="strip-metric">
+              <span class="strip-label">本机</span>
+              <span id="strip-host-cpu" class="strip-val">--</span>
+            </span>
+            <span class="strip-metric strip-metric-net">
+              <span id="strip-host-net" class="strip-val strip-val-muted">--</span>
+            </span>
+            <svg class="strip-chevron" viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true">
+              <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
 
-            <div class="bento-tile">
-              <div class="tile-top">
-                <span class="tile-label">AX630C CMM</span>
-                <span id="board-cmm-pct" class="tile-value tone-cyan">--%</span>
-              </div>
-              <div class="meter-track" aria-hidden="true">
-                <div id="board-cmm-bar" class="meter-fill fill-cyan" style="width: 0%"></div>
-              </div>
-              <div class="tile-foot">
-                <span id="board-cmm-detail" class="tile-sub">-- / -- MB</span>
-                <span id="board-cmm-free" class="tile-sub">空闲 -- MB</span>
-              </div>
-            </div>
-
-            <div class="bento-tile">
-              <div class="tile-top">
-                <span class="tile-label">温度 &amp; 忙锁</span>
-                <span id="board-temp-value" class="tile-value tone-neutral">-- °C</span>
-              </div>
-              <div class="busy-lock-row">
-                <span class="tile-sub">AI 忙锁</span>
-                <span id="board-busy-badge" class="pill pill-xs pill-muted">未知</span>
-              </div>
-              <div class="tile-foot">
-                <span id="board-busy-path" class="tile-sub busy-path-hint mono-text" title="/maixapp/modelbest/run/busy">/maixapp/modelbest/run/busy</span>
-              </div>
-            </div>
-
-            <div class="bento-tile">
-              <div class="tile-top">
-                <span class="tile-label">板载存储 (/)</span>
-                <span id="board-disk-pct" class="tile-value tone-neutral">--%</span>
-              </div>
-              <div class="meter-track" aria-hidden="true">
-                <div id="board-disk-bar" class="meter-fill" style="width: 0%"></div>
-              </div>
-              <div class="tile-foot">
-                <span id="board-disk-avail" class="tile-sub">剩余 --</span>
-                <span id="board-disk-detail" class="tile-sub">-- / --</span>
-              </div>
-            </div>
+        <div id="board-offline-banner" class="inline-notice notice-danger" hidden role="status">
+          <span id="board-offline-reason" class="inline-notice-text">未连接到松果 CAM</span>
+          <div class="inline-notice-actions">
+            <button type="button" id="btn-offline-connect" class="btn btn-xs btn-secondary">连接设置</button>
+            <button type="button" id="btn-offline-retry" class="btn btn-xs btn-ghost">重试</button>
           </div>
-        </article>
+        </div>
 
-        <!-- 本机实时推送卡片（2.4″ 副屏同源预览） -->
-        <article id="telemetry-card" class="surface-card overview-card telemetry-card" aria-labelledby="telemetry-heading">
-          <div class="card-header">
-            <div class="card-heading-group">
-              <h2 id="telemetry-heading" class="card-title">本机实时推送</h2>
-              <span id="tele-host-tag" class="meta-chip">--</span>
-            </div>
-            <div class="card-header-actions">
-              <span id="tele-poll-badge" class="pill pill-sm pill-ok">
-                <span class="status-dot" aria-hidden="true"></span>
-                <span>2.4″ 同源 · 2s</span>
-              </span>
-            </div>
-          </div>
-
-          <div id="tele-error-banner" class="alert-banner alert-warn" hidden role="status">
-            <div class="alert-body">
-              <strong class="alert-title">遥测拉取异常</strong>
-              <span id="tele-error-text" class="alert-text">等待本地采集服务恢复响应…</span>
-            </div>
-          </div>
-
-          <div class="bento-quad">
-            <div class="bento-tile">
-              <div class="tile-top">
-                <span class="tile-label">CPU</span>
-                <span id="tele-cpu-pct" class="tile-value tone-green">--%</span>
-              </div>
-              <div id="tele-cpu-cores" class="core-bars" aria-label="各逻辑核心占用分布"></div>
-              <div class="tile-foot">
-                <span id="tele-cpu-count" class="tile-sub">-- 核</span>
-                <span id="tele-cpu-load" class="tile-sub mono-text">Load --</span>
-              </div>
-            </div>
-
-            <div class="bento-tile">
-              <div class="tile-top">
-                <span class="tile-label tile-label-mem">内存</span>
-                <span class="tile-top-right">
-                  <span id="tele-mem-detail" class="tile-sub mono-text">-- / -- GB</span>
-                  <span id="tele-mem-pct" class="tile-value tone-green">--%</span>
-                </span>
-              </div>
-              <div class="meter-track" aria-hidden="true">
-                <div id="tele-mem-bar" class="meter-fill" style="width: 0%"></div>
-              </div>
-              <div class="swap-row">
-                <span id="tele-swap-label" class="tile-sub swap-label">Swap --</span>
-                <div class="meter-track meter-track-thin" aria-hidden="true">
-                  <div id="tele-swap-bar" class="meter-fill fill-amber" style="width: 0%"></div>
+        <!-- 层递展开的详细遥测区（共享底板 + 竖向细线，杜绝小卡片嵌套） -->
+        <div id="telemetry-drawer" class="telemetry-drawer" data-open="false" aria-hidden="true">
+          <div class="telemetry-drawer-body">
+            <div class="telemetry-split">
+              <!-- 板端明细 -->
+              <div class="telemetry-col">
+                <div class="telemetry-col-head">
+                  <span class="telemetry-col-title">松果 CAM</span>
+                  <span id="board-host-tag" class="telemetry-col-meta mono-text">--</span>
                 </div>
-              </div>
-            </div>
-
-            <div class="bento-tile">
-              <div class="tile-top">
-                <span class="tile-label">主网卡</span>
-                <code id="tele-net-nic" class="mono-pill">--</code>
-              </div>
-              <div class="net-speeds">
-                <div class="net-speed-row">
-                  <span class="net-dir dir-tx" aria-label="上传速率">↑</span>
-                  <span id="tele-net-tx" class="net-rate tone-cyan">--</span>
-                </div>
-                <div class="net-speed-row">
-                  <span class="net-dir dir-rx" aria-label="下载速率">↓</span>
-                  <span id="tele-net-rx" class="net-rate tone-green">--</span>
-                </div>
-              </div>
-              <div class="tile-foot">
-                <span id="tele-net-ip" class="tile-sub mono-text">IP --</span>
-              </div>
-            </div>
-
-            <div class="bento-tile">
-              <div class="tile-top">
-                <span id="tele-disk-title" class="tile-label">磁盘 &amp; 电源</span>
-                <span id="tele-disk-pct" class="tile-value tone-neutral">--%</span>
-              </div>
-              <div class="meter-track" aria-hidden="true">
-                <div id="tele-disk-bar" class="meter-fill" style="width: 0%"></div>
-              </div>
-              <div class="tile-foot">
-                <span id="tele-disk-free" class="tile-sub">剩余 --</span>
-                <span id="tele-disk-total" class="tile-sub">共 --</span>
-              </div>
-              <div class="battery-row">
-                <span class="tile-sub">电源</span>
-                <span id="tele-battery" class="tile-sub-strong">--</span>
-              </div>
-              <div id="tele-extra-row" class="extra-row" hidden>
-                <span id="tele-extra-text" class="tile-sub mono-text"></span>
-              </div>
-            </div>
-          </div>
-        </article>
-      </section>
-
-      <!-- 宽屏 Command Deck 双栏主舞台（展开投屏时 ≥1200px 自动左屏右启动台同屏联动） -->
-      <div id="command-deck" class="command-deck">
-        <!-- 远程实时屏幕与浏览器操控（默认折叠关闭，零常驻开销） -->
-        <section id="mirror-section" class="surface-card mirror-section" aria-labelledby="mirror-heading">
-          <div class="workspace-head mirror-head">
-            <div class="card-heading-group">
-              <h2 id="mirror-heading" class="card-title">远程屏幕与操控</h2>
-              <span id="mirror-state-pill" class="pill pill-sm pill-muted">已关闭</span>
-              <span id="mirror-meta-chip" class="meta-chip mono-text">按需开启 · 零常驻开销</span>
-            </div>
-            <div class="card-header-actions">
-              <button type="button" id="btn-mirror-snapshot" class="btn btn-sm btn-secondary" title="保存当前板端屏幕截图 (S)">
-                一键截图
-              </button>
-              <button
-                type="button"
-                id="btn-mirror-toggle"
-                class="btn btn-sm btn-primary"
-                aria-expanded="false"
-                aria-controls="mirror-panel-body"
-                title="展开或收起远程实时屏幕 (M)"
-              >
-                展开远程屏幕
-              </button>
-            </div>
-          </div>
-
-          <div id="mirror-panel-body" class="mirror-panel-body" hidden>
-            <div id="mirror-stage-wrap" class="mirror-stage-wrap">
-              <!-- MaixCAM2 阳极氧化铝机身拟物框 -->
-              <div class="mirror-bezel">
-                <div class="mirror-silkscreen" aria-hidden="true">
-                  <span class="silkscreen-label">MAIXCAM2 · 2.4″ 640×480</span>
-                  <span class="silkscreen-badge">HARDWARE DECK</span>
-                </div>
-
-                <!-- 顶部 HUD 状态条 -->
-                <div class="mirror-hud-top">
-                  <div class="mirror-hud-group">
-                    <span id="mirror-live-dot" class="live-dot dot-muted" aria-hidden="true"></span>
-                    <span id="mirror-hud-stats" class="hud-stats mono-text">待机 · 0 KB/s</span>
-                    <span id="mirror-osd-badge" class="hud-badge">OSD 未激活</span>
-                    <span id="mirror-viewers-badge" class="hud-badge">观众 0</span>
-                  </div>
-                  <div class="mirror-hud-actions">
-                    <div class="hud-seg" role="group" aria-label="画幅缩放">
-                      <button type="button" id="btn-mirror-zoom-1x" class="hud-btn is-active" data-mirror-zoom="1" aria-pressed="true" title="标准 1× 双栏画幅">
-                        1×
-                      </button>
-                      <button type="button" id="btn-mirror-zoom-15x" class="hud-btn" data-mirror-zoom="1.5" aria-pressed="false" title="放大 1.5× 宽幅视图">
-                        1.5×
-                      </button>
+                <div class="metric-rows">
+                  <div class="metric-row">
+                    <div class="metric-row-top">
+                      <span class="metric-name">系统内存</span>
+                      <span class="metric-nums">
+                        <span id="board-os-mem-detail" class="metric-sub mono-text">-- / -- MB</span>
+                        <span id="board-os-mem-pct" class="metric-pct">--%</span>
+                      </span>
                     </div>
-                    <button type="button" id="btn-mirror-fullscreen" class="hud-btn" title="全屏沉浸模式 (Esc 退出)">
-                      全屏
-                    </button>
+                    <div class="meter-track"><div id="board-os-mem-bar" class="meter-fill" style="width: 0%"></div></div>
                   </div>
-                </div>
-
-                <!-- 严格 4:3 实时视口与触控交互叠层 -->
-                <div class="mirror-viewport">
-                  <canvas
-                    id="mirror-canvas"
-                    class="mirror-canvas"
-                    width="640"
-                    height="480"
-                    aria-label="松果 CAM 640x480 实时屏幕画布，支持点击、长按与拖拽滑动"
-                  ></canvas>
-                  <canvas
-                    id="mirror-fx-canvas"
-                    class="mirror-fx-canvas"
-                    width="640"
-                    height="480"
-                    aria-hidden="true"
-                  ></canvas>
-                  <div id="mirror-switch-banner" class="mirror-switch-banner" hidden role="status">
-                    <span class="switch-spinner" aria-hidden="true"></span>
-                    <span id="mirror-switch-text">板端应用切换中…</span>
+                  <div class="metric-row">
+                    <div class="metric-row-top">
+                      <span class="metric-name">CMM 显存</span>
+                      <span class="metric-nums">
+                        <span id="board-cmm-detail" class="metric-sub mono-text">-- / -- MB</span>
+                        <span id="board-cmm-pct" class="metric-pct">--%</span>
+                      </span>
+                    </div>
+                    <div class="meter-track"><div id="board-cmm-bar" class="meter-fill fill-accent" style="width: 0%"></div></div>
                   </div>
-                  <div id="mirror-overlay" class="mirror-overlay">
-                    <p id="mirror-overlay-text" class="mirror-overlay-text">点击「展开远程屏幕」连接松果 CAM 实时画面</p>
-                    <button type="button" id="btn-mirror-reconnect-overlay" class="btn btn-sm btn-primary" hidden>
-                      立即重连
-                    </button>
+                  <div class="metric-row">
+                    <div class="metric-row-top">
+                      <span class="metric-name">存储空间</span>
+                      <span class="metric-nums">
+                        <span id="board-disk-detail" class="metric-sub mono-text">-- / --</span>
+                        <span id="board-disk-pct" class="metric-pct">--%</span>
+                      </span>
+                    </div>
+                    <div class="meter-track"><div id="board-disk-bar" class="meter-fill" style="width: 0%"></div></div>
                   </div>
-                </div>
-
-                <!-- 底部 HUD 状态条（严禁截断） -->
-                <div class="mirror-hud-bottom">
-                  <span id="mirror-coord-text" class="hud-coord mono-text">坐标 --, --</span>
-                  <span id="mirror-hint" class="mirror-hint">直接注入原生 /dev/input 触控与按键，支持点击、长按与拖拽滑动</span>
+                  <div class="metric-kv-row">
+                    <span class="metric-kv">
+                      <span class="metric-name">芯片温度</span>
+                      <span id="board-temp-value" class="metric-pct">--</span>
+                    </span>
+                    <span class="metric-kv">
+                      <span class="metric-name">AI 状态</span>
+                      <span id="board-busy-badge" class="status-text">--</span>
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              <!-- 紧贴 Bezel 下沿的硬件遥控底座（Deck Dock） -->
-              <div class="mirror-dock" aria-label="硬件遥控底座">
-                <div class="mirror-dock-keys">
-                  <button
-                    type="button"
-                    id="btn-func-short"
-                    class="btn btn-sm btn-dock"
-                    title="Pinea Deck 切设置菜单；普通 MaixPy 应用短按退出 (F)"
-                  >
-                    <span>Func 短按</span>
-                    <kbd>F</kbd>
-                  </button>
-                  <button
-                    type="button"
-                    id="btn-func-long"
-                    class="btn btn-sm btn-dock btn-dock-long"
-                    title="两段确认后模拟持续按住 Func 键 2.1 秒退出 (Shift+F)"
-                  >
-                    <span>Func 长按退出</span>
-                    <kbd>⇧F</kbd>
-                  </button>
-                  <button type="button" id="btn-mirror-home" class="btn btn-sm btn-dock" title="停止前台应用并返回开发板桌面">
-                    回桌面
-                  </button>
-                  <button type="button" id="btn-mirror-reconnect" class="btn btn-sm btn-dock" title="立即重新建立投屏连接">
-                    重连
-                  </button>
+              <!-- 本机明细 -->
+              <div class="telemetry-col">
+                <div class="telemetry-col-head">
+                  <span class="telemetry-col-title">本机遥测</span>
+                  <span id="tele-host-tag" class="telemetry-col-meta mono-text">--</span>
                 </div>
-
-                <div class="mirror-dock-settings">
-                  <div id="mirror-preset-group" class="mirror-preset-group segmented-control" role="group" aria-label="投屏清晰度与帧率档位">
-                    <button type="button" class="seg-btn mirror-preset-btn" data-mirror-fps="5" data-mirror-quality="65" aria-pressed="false" title="省流静态监控 · 5fps / Q65">
-                      5fps 省流
-                    </button>
-                    <button type="button" class="seg-btn mirror-preset-btn is-active" data-mirror-fps="10" data-mirror-quality="75" aria-pressed="true" title="均衡日常操控 · 10fps / Q75">
-                      10fps 标准
-                    </button>
-                    <button type="button" class="seg-btn mirror-preset-btn" data-mirror-fps="15" data-mirror-quality="75" aria-pressed="false" title="流畅动画交互 · 15fps / Q75">
-                      15fps 流畅
-                    </button>
+                <div id="tele-error-banner" class="inline-notice notice-warn" hidden role="status">
+                  <span id="tele-error-text" class="inline-notice-text">本机遥测暂不可用</span>
+                </div>
+                <div class="metric-rows">
+                  <div class="metric-row">
+                    <div class="metric-row-top">
+                      <span class="metric-name">CPU</span>
+                      <span class="metric-nums">
+                        <span id="tele-cpu-load" class="metric-sub mono-text">--</span>
+                        <span id="tele-cpu-pct" class="metric-pct">--%</span>
+                      </span>
+                    </div>
+                    <div id="tele-cpu-cores" class="core-bars" aria-label="核心负载"></div>
                   </div>
-
-                  <label class="mirror-auto-toggle">
-                    <input type="checkbox" id="chk-mirror-auto-open" checked />
-                    <span>启动应用时自动展开</span>
-                  </label>
+                  <div class="metric-row">
+                    <div class="metric-row-top">
+                      <span class="metric-name">内存</span>
+                      <span class="metric-nums">
+                        <span id="tele-mem-detail" class="metric-sub mono-text">-- / -- GB</span>
+                        <span id="tele-mem-pct" class="metric-pct">--%</span>
+                      </span>
+                    </div>
+                    <div class="meter-track"><div id="tele-mem-bar" class="meter-fill" style="width: 0%"></div></div>
+                  </div>
+                  <div class="metric-row">
+                    <div class="metric-row-top">
+                      <span class="metric-name">磁盘</span>
+                      <span class="metric-nums">
+                        <span id="tele-disk-detail" class="metric-sub mono-text">--</span>
+                        <span id="tele-disk-pct" class="metric-pct">--%</span>
+                      </span>
+                    </div>
+                    <div class="meter-track"><div id="tele-disk-bar" class="meter-fill" style="width: 0%"></div></div>
+                  </div>
+                  <div class="metric-kv-row">
+                    <span class="metric-kv">
+                      <span id="tele-net-nic" class="metric-name mono-text">--</span>
+                      <span id="tele-net-summary" class="metric-sub mono-text">--</span>
+                    </span>
+                    <span class="metric-kv">
+                      <span class="metric-name">电源</span>
+                      <span id="tele-battery" class="metric-sub">--</span>
+                    </span>
+                  </div>
+                  <div id="tele-extra-row" class="metric-extra-row" hidden>
+                    <span id="tele-extra-text" class="metric-sub mono-text"></span>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
-        </section>
+        </div>
+      </div>
+    </section>
 
-        <!-- 板端应用管理台 -->
-        <section id="apps-section" class="surface-card apps-workspace" aria-labelledby="apps-workspace-heading">
-          <div class="workspace-head">
-            <div class="card-heading-group">
-              <h2 id="apps-workspace-heading" class="card-title">板端应用管理台</h2>
-              <span id="apps-summary-badge" class="meta-chip">等待读取应用列表…</span>
+    <!-- 主舞台：左侧按需滑入远程屏幕 + 右侧纯粹应用与桌面工作区 -->
+    <main class="main-content">
+      <div id="command-deck" class="command-deck">
+        <!-- 远程屏幕舞台（默认收起零占位、零后台开销） -->
+        <aside id="mirror-section" class="mirror-stage" aria-label="远程屏幕" hidden>
+          <div id="mirror-stage-wrap" class="mirror-stage-wrap">
+            <div class="mirror-viewport">
+              <canvas
+                id="mirror-canvas"
+                class="mirror-canvas"
+                width="640"
+                height="480"
+                aria-label="松果 CAM 实时画面"
+              ></canvas>
+              <canvas
+                id="mirror-fx-canvas"
+                class="mirror-fx-canvas"
+                width="640"
+                height="480"
+                aria-hidden="true"
+              ></canvas>
+
+              <!-- 悬浮轻量化顶 HUD -->
+              <div class="mirror-hud-float">
+                <div class="mirror-hud-pill">
+                  <span id="mirror-live-dot" class="live-dot dot-muted" aria-hidden="true"></span>
+                  <span id="mirror-hud-stats" class="hud-stats mono-text">连接中</span>
+                </div>
+                <div class="mirror-hud-tools">
+                  <button type="button" id="btn-mirror-snapshot" class="hud-icon-btn" title="截图 (S)" aria-label="保存截图">
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                      <path d="M2.5 5.2A1.2 1.2 0 0 1 3.7 4h1.6l.9-1.3h3.6l.9 1.3h1.6a1.2 1.2 0 0 1 1.2 1.2v6.6a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V5.2Z" stroke="currentColor" stroke-width="1.3"/>
+                      <circle cx="8" cy="8.3" r="2.2" stroke="currentColor" stroke-width="1.3"/>
+                    </svg>
+                  </button>
+                  <button type="button" id="btn-mirror-zoom-toggle" class="hud-icon-btn mono-text" data-mirror-zoom="1" title="切换 1× / 1.5× 画幅">
+                    1×
+                  </button>
+                  <button type="button" id="btn-mirror-fullscreen" class="hud-icon-btn" title="全屏" aria-label="全屏">
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                      <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                  <button type="button" id="btn-mirror-close" class="hud-icon-btn" title="关闭远程屏幕 (M)" aria-label="关闭远程屏幕">
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                      <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- 切换过渡胶囊 -->
+              <div id="mirror-switch-banner" class="mirror-switch-banner" hidden role="status" aria-live="polite">
+                <span class="switch-spinner" aria-hidden="true"></span>
+                <span id="mirror-switch-text">切换中…</span>
+              </div>
+
+              <!-- 悬停坐标胶囊（仅移入画面时显示） -->
+              <span id="mirror-coord-text" class="mirror-coord-pill mono-text" hidden></span>
+
+              <!-- 断开 / 休眠遮罩 -->
+              <div id="mirror-overlay" class="mirror-overlay" hidden>
+                <p id="mirror-overlay-text" class="mirror-overlay-text">等待画面…</p>
+                <button type="button" id="btn-mirror-reconnect-overlay" class="btn btn-sm btn-secondary">
+                  重新连接
+                </button>
+              </div>
+            </div>
+
+            <!-- 极简硬件操控条 -->
+            <div class="mirror-controls">
+              <div class="mirror-keys" role="group" aria-label="板端按键">
+                <button type="button" id="btn-func-short" class="btn btn-xs btn-secondary" title="短按物理 Func 键 (F)">
+                  Func 短按
+                </button>
+                <button type="button" id="btn-func-long" class="btn btn-xs btn-secondary" title="长按 Func 键 2 秒退出当前应用 (Shift+F)">
+                  Func 长按
+                </button>
+                <button type="button" id="btn-mirror-home" class="btn btn-xs btn-secondary" disabled title="停止前台应用并返回桌面">
+                  回桌面
+                </button>
+              </div>
+
+              <div class="mirror-prefs">
+                <div id="mirror-preset-group" class="preset-seg" role="group" aria-label="帧率档位">
+                  <button type="button" class="preset-btn" data-mirror-fps="5" data-mirror-quality="65" aria-pressed="false">5</button>
+                  <button type="button" class="preset-btn is-active" data-mirror-fps="10" data-mirror-quality="75" aria-pressed="true">10</button>
+                  <button type="button" class="preset-btn" data-mirror-fps="15" data-mirror-quality="75" aria-pressed="false">15</button>
+                </div>
+                <label class="auto-open-check" title="启动应用时自动展开远程屏幕">
+                  <input type="checkbox" id="chk-mirror-auto-open" checked>
+                  <span>自动展开</span>
+                </label>
+              </div>
             </div>
           </div>
+        </aside>
 
-          <div class="quick-actions-bar" aria-label="板端快捷部署与清理动作">
-            <div class="quick-actions-primary">
-              <button type="button" id="btn-deploy-deck" class="btn btn-sm btn-primary" disabled>
-                一键部署并启动 Pinea Deck 副屏
-              </button>
-              <div id="external-projects-bar" class="external-projects-bar" aria-label="外部登记项目部署" hidden></div>
-            </div>
-            <div class="quick-actions-danger">
-              <button type="button" id="btn-cleanup-custom" class="btn btn-sm btn-danger-outline" disabled>
-                归还前清理自建应用
-              </button>
-            </div>
-          </div>
-
-          <div class="apps-toolbar">
-            <div id="app-tablist" class="app-tablist segmented-control" role="tablist" aria-label="板端应用分组">
-              <button
-                type="button"
-                id="tab-custom"
-                class="tab-btn"
-                role="tab"
-                data-group="custom"
-                aria-selected="true"
-                tabindex="0"
-              >
-                <span>自建应用</span>
+        <!-- 应用与板端桌面工作区（直接铺在主画布，不再套外层大卡片） -->
+        <section id="apps-section" class="apps-workspace" aria-label="应用与桌面管理">
+          <div class="apps-nav-bar">
+            <div id="app-tablist" class="app-tablist" role="tablist" aria-label="应用视图">
+              <span id="tab-indicator" class="tab-indicator" aria-hidden="true"></span>
+              <button type="button" id="tab-custom" class="tab-btn" role="tab" data-group="custom" aria-selected="true" tabindex="0">
+                <span>自建</span>
                 <span id="count-custom" class="tab-count">0</span>
               </button>
-              <button
-                type="button"
-                id="tab-modelbest"
-                class="tab-btn"
-                role="tab"
-                data-group="modelbest"
-                aria-selected="false"
-                tabindex="-1"
-              >
-                <span>面壁套件</span>
+              <button type="button" id="tab-modelbest" class="tab-btn" role="tab" data-group="modelbest" aria-selected="false" tabindex="-1">
+                <span>面壁</span>
                 <span id="count-modelbest" class="tab-count">0</span>
               </button>
-              <button
-                type="button"
-                id="tab-sipeed"
-                class="tab-btn"
-                role="tab"
-                data-group="sipeed"
-                aria-selected="false"
-                tabindex="-1"
-              >
-                <span>Sipeed 预装</span>
+              <button type="button" id="tab-sipeed" class="tab-btn" role="tab" data-group="sipeed" aria-selected="false" tabindex="-1">
+                <span>Sipeed</span>
                 <span id="count-sipeed" class="tab-count">0</span>
               </button>
-              <button
-                type="button"
-                id="tab-desktop"
-                class="tab-btn tab-btn-desktop"
-                role="tab"
-                data-group="desktop"
-                aria-selected="false"
-                tabindex="-1"
-              >
-                <span>板端桌面</span>
+              <button type="button" id="tab-desktop" class="tab-btn" role="tab" data-group="desktop" aria-selected="false" tabindex="-1">
+                <span>桌面</span>
                 <span id="count-desktop" class="tab-count">0</span>
                 <span id="desktop-dirty-dot" class="tab-dirty-dot" hidden aria-hidden="true"></span>
               </button>
             </div>
 
             <div class="search-field">
-              <label for="app-search-input" class="sr-only">搜索板端应用</label>
+              <svg class="search-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                <circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" stroke-width="1.4"/>
+                <path d="m11 11 2.8 2.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+              </svg>
+              <label for="app-search-input" class="sr-only">搜索应用</label>
               <input
                 type="search"
                 id="app-search-input"
                 class="search-input"
-                placeholder="搜索应用名称、ID 或作者…"
+                placeholder="搜索应用"
                 autocomplete="off"
                 spellcheck="false"
               >
@@ -492,8 +459,7 @@
                 type="button"
                 id="btn-search-clear"
                 class="search-clear-btn"
-                aria-label="清空搜索关键词"
-                title="清空搜索 (Esc)"
+                aria-label="清空搜索"
                 hidden
               >
                 ×
@@ -512,79 +478,48 @@
               <div id="grid-sipeed" class="app-grid"></div>
             </div>
             <div id="panel-desktop" role="tabpanel" aria-labelledby="tab-desktop" hidden>
-              <div id="desktop-drift-banner" class="alert-banner alert-warn desktop-drift-banner" hidden role="status">
-                <div class="alert-body">
-                  <strong class="alert-title">板端桌面顺序已被外部重置</strong>
-                  <span id="desktop-drift-text" class="alert-text">检测到板端当前顺序与本地记忆不一致（可能由 OTA 或系统应用商店重建）。</span>
-                </div>
-                <button type="button" id="btn-desktop-reapply" class="btn btn-sm btn-warn-outline">
-                  恢复我保存的顺序
+              <div id="desktop-drift-banner" class="inline-notice notice-warn desktop-drift-banner" hidden role="status">
+                <span class="inline-notice-text">板端顺序与本地记忆不一致</span>
+                <button type="button" id="btn-desktop-reapply" class="btn btn-xs btn-secondary">
+                  恢复已保存顺序
                 </button>
               </div>
 
-              <div id="desktop-order-toolbar" class="desktop-order-toolbar" aria-label="板端桌面图标顺序编排工具栏">
-                <div class="desktop-toolbar-info">
-                  <span id="desktop-order-status" class="desktop-order-status">
-                    拖拽图标即可调整板端桌面顺序 · 前 6 格对应 2.4″ 首屏（3×2）
-                  </span>
-                </div>
+              <div id="desktop-order-toolbar" class="desktop-order-toolbar">
+                <span id="desktop-order-status" class="desktop-order-status"></span>
                 <div class="desktop-toolbar-actions">
-                  <button type="button" id="btn-desktop-pin-custom" class="btn btn-sm btn-secondary" disabled>
+                  <button type="button" id="btn-desktop-pin-custom" class="btn btn-xs btn-ghost" disabled>
                     自建置顶
                   </button>
-                  <button type="button" id="btn-desktop-discard" class="btn btn-sm btn-ghost" disabled>
-                    放弃修改
-                  </button>
-                  <button type="button" id="btn-desktop-reset" class="btn btn-sm btn-danger-outline" disabled>
+                  <button type="button" id="btn-desktop-reset" class="btn btn-xs btn-ghost" disabled>
                     恢复默认
                   </button>
-                  <button type="button" id="btn-desktop-save" class="btn btn-sm btn-primary" disabled>
+                  <button type="button" id="btn-desktop-discard" class="btn btn-xs btn-ghost" hidden disabled>
+                    放弃
+                  </button>
+                  <button type="button" id="btn-desktop-save" class="btn btn-xs btn-primary" hidden disabled>
                     应用到板端
                   </button>
                 </div>
               </div>
 
-              <div id="grid-desktop" class="desktop-grid" aria-label="松果 CAM 3 列桌面图标排序网格"></div>
+              <div id="grid-desktop" class="desktop-stage" aria-label="板端桌面 3 列图标顺序"></div>
             </div>
           </div>
         </section>
       </div>
     </main>
-
-    <!-- 底部 IDE 风格状态与操作日志条 -->
-    <footer class="log-bar" aria-label="操作日志">
-      <div class="log-bar-head">
-        <div class="log-latest-wrap">
-          <span class="log-badge">操作日志</span>
-          <span id="log-latest-dot" class="status-dot dot-muted" aria-hidden="true"></span>
-          <span id="log-latest" class="log-latest-text">工作台已就绪，正在同步板端与遥测状态…</span>
-        </div>
-        <div class="log-bar-actions">
-          <span id="log-count" class="meta-chip">0 条</span>
-          <button type="button" id="btn-log-toggle" class="btn btn-xs btn-ghost" aria-expanded="false" aria-controls="log-drawer">
-            展开日志
-          </button>
-          <button type="button" id="btn-log-clear" class="btn btn-xs btn-ghost">
-            清空
-          </button>
-        </div>
-      </div>
-      <div id="log-drawer" class="log-drawer" hidden>
-        <ol id="log-list" class="log-list"></ol>
-      </div>
-    </footer>
   </div>
 
-  <!-- Toast 通知区与读屏播报 -->
-  <div id="toast-region" class="toast-region" role="region" aria-label="操作通知"></div>
+  <!-- Sonner 风格右下角栈式轻提示 -->
+  <div id="toast-region" class="toast-region" role="region" aria-label="通知"></div>
   <div id="sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
-  <!-- 原生安全二次确认弹窗 -->
+  <!-- 原生二次确认弹窗 -->
   <dialog id="confirm-dialog" class="modal-dialog confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message" closedby="closerequest">
     <form method="dialog" class="dialog-card">
       <div class="dialog-header">
-        <span id="confirm-badge" class="pill pill-sm pill-danger">高风险确认</span>
-        <h2 id="confirm-title" class="dialog-title">确认执行操作</h2>
+        <h2 id="confirm-title" class="dialog-title">确认操作</h2>
       </div>
       <p id="confirm-message" class="dialog-message"></p>
       <p id="confirm-detail" class="dialog-detail" hidden></p>
@@ -593,69 +528,178 @@
           取消
         </button>
         <button type="submit" id="confirm-ok-btn" class="btn btn-danger" value="confirm">
-          确认执行
+          确认
         </button>
       </div>
     </form>
   </dialog>
 
-  <!-- 原生扫码配对与采集地址弹窗 -->
+  <!-- 原生设备连接设置弹窗（支持 IP / 端口 / 账号 / 密钥与会话密码 / 一键免密） -->
+  <dialog id="connection-dialog" class="modal-dialog connection-dialog" aria-labelledby="connection-title" closedby="any">
+    <form id="connection-form" class="dialog-card" novalidate>
+      <div class="dialog-header dialog-header-row">
+        <h2 id="connection-title" class="dialog-title">设备连接</h2>
+        <span id="conn-dialog-state" class="conn-meta-tag mono-text">--</span>
+      </div>
+
+      <div class="form-fields">
+        <div class="form-row-split">
+          <label class="field-group field-grow">
+            <span class="field-label">设备地址</span>
+            <input
+              type="text"
+              id="conn-host"
+              class="text-input mono-text"
+              placeholder="如 192.168.1.88（留空仅走 USB）"
+              autocomplete="off"
+              spellcheck="false"
+            >
+          </label>
+          <label class="field-group field-port">
+            <span class="field-label">端口</span>
+            <input
+              type="number"
+              id="conn-port"
+              class="text-input mono-text"
+              min="1"
+              max="65535"
+              value="22"
+              required
+            >
+          </label>
+        </div>
+
+        <label class="field-check">
+          <input type="checkbox" id="conn-usb-first" checked>
+          <span>优先尝试 USB 直连（10.79.64.1）</span>
+        </label>
+
+        <div class="form-row-split">
+          <label class="field-group field-grow">
+            <span class="field-label">账号</span>
+            <input
+              type="text"
+              id="conn-user"
+              class="text-input mono-text"
+              value="root"
+              autocomplete="username"
+              spellcheck="false"
+              required
+            >
+          </label>
+          <div class="field-group field-auth">
+            <span class="field-label">认证方式</span>
+            <div class="preset-seg auth-mode-seg" role="group" aria-label="SSH 认证方式">
+              <button type="button" id="btn-auth-key" class="preset-btn is-active" data-auth-mode="key" aria-pressed="true">密钥</button>
+              <button type="button" id="btn-auth-password" class="preset-btn" data-auth-mode="password" aria-pressed="false">密码</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="conn-key-panel" class="field-panel">
+          <label class="field-group">
+            <span class="field-label">私钥路径</span>
+            <input
+              type="text"
+              id="conn-ssh-key"
+              class="text-input mono-text"
+              placeholder="留空自动使用系统默认密钥"
+              autocomplete="off"
+              spellcheck="false"
+            >
+          </label>
+        </div>
+
+        <div id="conn-password-panel" class="field-panel" hidden>
+          <label class="field-group">
+            <span class="field-label">SSH 密码</span>
+            <div class="password-input-wrap">
+              <input
+                type="password"
+                id="conn-password"
+                class="text-input mono-text"
+                placeholder="输入登录密码（仅存当前会话内存）"
+                autocomplete="current-password"
+              >
+              <button type="button" id="btn-toggle-password" class="btn btn-xs btn-ghost password-eye-btn" aria-label="显示或隐藏密码">
+                显示
+              </button>
+            </div>
+          </label>
+          <label id="conn-install-key-row" class="field-check" hidden>
+            <input type="checkbox" id="conn-install-key" checked>
+            <span id="conn-install-key-label">连接后写入本机公钥实现永久免密</span>
+          </label>
+        </div>
+      </div>
+
+      <div id="conn-feedback" class="conn-feedback" hidden role="status"></div>
+
+      <div class="dialog-actions dialog-actions-between">
+        <button type="button" id="btn-conn-test" class="btn btn-secondary">测试连接</button>
+        <div class="dialog-actions-right">
+          <button type="button" id="btn-conn-cancel" class="btn btn-ghost">取消</button>
+          <button type="submit" id="btn-conn-save" class="btn btn-primary">保存并连接</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 原生扫码配对弹窗 -->
   <dialog id="pairing-dialog" class="modal-dialog pairing-dialog" aria-labelledby="pairing-title" closedby="any">
     <div class="dialog-card">
       <div class="dialog-header dialog-header-row">
-        <div class="dialog-header-copy">
-          <span class="pill pill-sm pill-cyan">扫码配对</span>
-          <h2 id="pairing-title" class="dialog-title">板端采集地址与配对二维码</h2>
-        </div>
-        <div class="segmented-control pairing-channel-seg" role="group" aria-label="切换二维码链路">
-          <button type="button" id="btn-pairing-usb" class="seg-btn is-active" aria-pressed="true">
-            USB 直连
-          </button>
-          <button type="button" id="btn-pairing-lan" class="seg-btn" aria-pressed="false">
-            局域网
-          </button>
+        <h2 id="pairing-title" class="dialog-title">扫码配对</h2>
+        <div class="preset-seg pairing-channel-seg" role="group" aria-label="切换链路">
+          <button type="button" id="btn-pairing-usb" class="preset-btn is-active" aria-pressed="true">USB</button>
+          <button type="button" id="btn-pairing-lan" class="preset-btn" aria-pressed="false">局域网</button>
         </div>
       </div>
 
       <div class="pairing-qr-stage">
         <div class="pairing-qr-frame">
-          <canvas id="pairing-qr-canvas" class="pairing-qr-canvas" width="220" height="220" aria-label="松果 CAM 扫码配对二维码"></canvas>
+          <canvas id="pairing-qr-canvas" class="pairing-qr-canvas" width="212" height="212" aria-label="配对二维码"></canvas>
         </div>
-        <p class="pairing-guide">
-          在松果 CAM 上点击右上角设置齿轮 →「扫码改地址」，对准二维码即可自动保存本机采集地址。
-        </p>
+        <p class="pairing-guide">在设备右上角进入「扫码改地址」扫描即可完成连接。</p>
       </div>
 
-      <div class="endpoints-box" aria-label="完整板端采集地址">
-        <span class="endpoints-heading">板端采集地址（完整 URL，支持一键复制）</span>
-        <div class="endpoint-list">
-          <div class="endpoint-item">
-            <span class="endpoint-tag">USB</span>
-            <code id="endpoint-usb" class="endpoint-url">等待探测…</code>
-            <span class="copy-wrap">
-              <button type="button" class="btn btn-xs btn-ghost copy-btn" data-copy-target="endpoint-usb" aria-label="复制 USB 采集地址">
-                复制
-              </button>
-              <span class="copy-tip" role="status"></span>
-            </span>
-          </div>
-          <div class="endpoint-item">
-            <span class="endpoint-tag">局域网</span>
-            <code id="endpoint-lan" class="endpoint-url">等待探测…</code>
-            <span class="copy-wrap">
-              <button type="button" class="btn btn-xs btn-ghost copy-btn" data-copy-target="endpoint-lan" aria-label="复制局域网采集地址">
-                复制
-              </button>
-              <span class="copy-tip" role="status"></span>
-            </span>
-          </div>
+      <div class="endpoint-list">
+        <div class="endpoint-item">
+          <span class="endpoint-tag">USB</span>
+          <code id="endpoint-usb" class="endpoint-url">--</code>
+          <span class="copy-wrap">
+            <button type="button" class="btn btn-xs btn-ghost copy-btn" data-copy-target="endpoint-usb">复制</button>
+            <span class="copy-tip" role="status"></span>
+          </span>
+        </div>
+        <div class="endpoint-item">
+          <span class="endpoint-tag">局域网</span>
+          <code id="endpoint-lan" class="endpoint-url">--</code>
+          <span class="copy-wrap">
+            <button type="button" class="btn btn-xs btn-ghost copy-btn" data-copy-target="endpoint-lan">复制</button>
+            <span class="copy-tip" role="status"></span>
+          </span>
         </div>
       </div>
 
       <form method="dialog" class="dialog-actions">
-        <button type="submit" class="btn btn-secondary" value="close">
-          关闭
-        </button>
+        <button type="submit" class="btn btn-secondary" value="close">完成</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- 按需展开的活动记录弹窗（替代常驻底栏日志） -->
+  <dialog id="activity-dialog" class="modal-dialog activity-dialog" aria-labelledby="activity-title" closedby="any">
+    <div class="dialog-card">
+      <div class="dialog-header dialog-header-row">
+        <h2 id="activity-title" class="dialog-title">活动记录</h2>
+        <button type="button" id="btn-log-clear" class="btn btn-xs btn-ghost">清空</button>
+      </div>
+      <div id="log-drawer" class="activity-list-wrap">
+        <ol id="log-list" class="log-list"></ol>
+      </div>
+      <form method="dialog" class="dialog-actions">
+        <button type="submit" class="btn btn-secondary" value="close">关闭</button>
       </form>
     </div>
   </dialog>
@@ -664,51 +708,20 @@
   <dialog id="shortcut-dialog" class="modal-dialog shortcut-dialog" aria-labelledby="shortcut-title" closedby="any">
     <div class="dialog-card">
       <div class="dialog-header">
-        <span class="pill pill-sm pill-muted">键盘操控</span>
-        <h2 id="shortcut-title" class="dialog-title">全局快捷键速查</h2>
+        <h2 id="shortcut-title" class="dialog-title">快捷键</h2>
       </div>
-
       <dl class="shortcut-list">
-        <div class="shortcut-row">
-          <dt><kbd>M</kbd></dt>
-          <dd>展开或收起远程屏幕</dd>
-        </div>
-        <div class="shortcut-row">
-          <dt><kbd>F</kbd></dt>
-          <dd>发送 Func 短按（切设置 / 退出普通应用）</dd>
-        </div>
-        <div class="shortcut-row">
-          <dt><kbd>Shift</kbd> + <kbd>F</kbd></dt>
-          <dd>武装 Func 长按退出（3.5 秒内再按确认）</dd>
-        </div>
-        <div class="shortcut-row">
-          <dt><kbd>S</kbd></dt>
-          <dd>一键抓取板端屏幕截图</dd>
-        </div>
-        <div class="shortcut-row">
-          <dt><kbd>/</kbd></dt>
-          <dd>聚焦板端应用搜索框</dd>
-        </div>
-        <div class="shortcut-row">
-          <dt><kbd>R</kbd></dt>
-          <dd>立即刷新板端状态与应用列表</dd>
-        </div>
-        <div class="shortcut-row">
-          <dt><kbd>?</kbd></dt>
-          <dd>打开或关闭快捷键速查表</dd>
-        </div>
-        <div class="shortcut-row">
-          <dt><kbd>Esc</kbd></dt>
-          <dd>逐层退出全屏 / 取消武装 / 关闭弹窗 / 清空搜索</dd>
-        </div>
+        <div class="shortcut-row"><dt><kbd>M</kbd></dt><dd>展开 / 收起远程屏幕</dd></div>
+        <div class="shortcut-row"><dt><kbd>F</kbd></dt><dd>短按 Func 键</dd></div>
+        <div class="shortcut-row"><dt><kbd>Shift</kbd> + <kbd>F</kbd></dt><dd>长按 Func 键退出应用</dd></div>
+        <div class="shortcut-row"><dt><kbd>S</kbd></dt><dd>保存屏幕截图</dd></div>
+        <div class="shortcut-row"><dt><kbd>/</kbd></dt><dd>搜索应用</dd></div>
+        <div class="shortcut-row"><dt><kbd>R</kbd></dt><dd>刷新状态</dd></div>
+        <div class="shortcut-row"><dt><kbd>Esc</kbd></dt><dd>关闭浮层或清空搜索</dd></div>
+        <div class="shortcut-row"><dt><kbd>?</kbd></dt><dd>打开 / 关闭快捷键</dd></div>
       </dl>
-
-      <p class="dialog-detail">在输入框输入或模态弹窗打开期间，不会拦截单键快捷键。</p>
-
       <form method="dialog" class="dialog-actions">
-        <button type="submit" class="btn btn-secondary" value="close">
-          关闭
-        </button>
+        <button type="submit" class="btn btn-secondary" value="close">关闭</button>
       </form>
     </div>
   </dialog>

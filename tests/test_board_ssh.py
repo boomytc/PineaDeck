@@ -19,6 +19,7 @@ from pinea_deck.board_ssh import (
     build_icon_tar_script,
     build_reorder_app_info_script,
     build_reset_app_info_script,
+    build_ssh_base_args,
     build_status_probe_script,
     build_stop_foreground_script,
     create_board_archive,
@@ -34,7 +35,12 @@ from pinea_deck.board_ssh import (
     parse_icon_stats,
     prioritize_hosts,
     reorder_app_info_text,
+    ssh_askpass_env,
     validate_app_id,
+    validate_auth_mode,
+    validate_board_host,
+    validate_board_port,
+    validate_board_user,
     validate_icon_relpath,
 )
 from pinea_deck.config import AppConfig, BoardConfig, ExternalProjectConfig
@@ -728,5 +734,129 @@ def test_board_order_persistence_drift_detection_and_auto_reapply(
     snap_reset = manager.list_apps()
     assert snap_reset["order_drifted"] is False
     assert snap_reset["saved_order"] == []
+
+
+def test_connection_validators_askpass_security_and_hot_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import yaml
+
+    assert validate_board_host("192.168.1.88") == "192.168.1.88"
+    assert validate_board_host("maixcam2.local") == "maixcam2.local"
+    assert validate_board_host("[::1]") == "::1"
+    for bad_host in ("", "-oProxyCommand=id", "192.168.1.1;id", "bad host"):
+        with pytest.raises(ValueError):
+            validate_board_host(bad_host)
+
+    assert validate_board_port(2222) == 2222
+    for bad_port in (0, -1, 65536):
+        with pytest.raises(ValueError):
+            validate_board_port(bad_port)
+
+    assert validate_board_user("root") == "root"
+    for bad_user in ("", "-root", "root;id", "bad user"):
+        with pytest.raises(ValueError):
+            validate_board_user(bad_user)
+
+    assert validate_auth_mode("KEY") == "key"
+    assert validate_auth_mode("password") == "password"
+    with pytest.raises(ValueError):
+        validate_auth_mode("token")
+
+    # 自定义端口与密码模式参数校验：密码绝不能进入 argv，且 askpass 脚本不落盘密码、退出即清理
+    pw_cfg = BoardConfig(
+        hosts=["192.168.8.9"],
+        port=2222,
+        user="root",
+        auth_mode="password",
+        password="secret-pw-value",
+    )
+    args = build_ssh_base_args(pw_cfg)
+    assert "-p" in args and args[args.index("-p") + 1] == "2222"
+    assert "BatchMode=no" in args
+    assert "secret-pw-value" not in " ".join(args)
+
+    with ssh_askpass_env(pw_cfg) as env:
+        assert env is not None
+        assert env["_PINEA_SSH_PASS"] == "secret-pw-value"
+        assert env["SSH_ASKPASS_REQUIRE"] == "force"
+        script_path = Path(env["SSH_ASKPASS"])
+        assert script_path.is_file()
+        assert "secret-pw-value" not in script_path.read_text(encoding="utf-8")
+    assert not script_path.exists()
+    assert not script_path.parent.exists()
+
+    # 预置其他 config.local.yaml 字段，验证保存连接时不会覆盖丢失且绝不写入明文密码
+    local_yaml = tmp_path / "config.local.yaml"
+    local_yaml.write_text(
+        yaml.safe_dump({"external_projects": [{"id": "demo", "name": "Demo"}]}, allow_unicode=True),
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig(board=BoardConfig(hosts=["10.79.64.1"]), product_root=tmp_path)
+    manager = BoardSSHManager(cfg, product_root=tmp_path)
+
+    # 模拟本机公钥
+    fake_pub = tmp_path / "id_ed25519.pub"
+    fake_priv = tmp_path / "id_ed25519"
+    fake_pub.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host\n", encoding="utf-8")
+    fake_priv.write_text("PRIVATE", encoding="utf-8")
+
+    def fake_run_ssh(cmd: str, **kwargs: object) -> tuple[str, subprocess.CompletedProcess[bytes]]:
+        if "__PINEA_CONN_OK__" in cmd:
+            return "192.168.8.9", subprocess.CompletedProcess([], 0, b"__PINEA_CONN_OK__\nmaixcam2\n", b"")
+        return "192.168.8.9", subprocess.CompletedProcess([], 0, b"", b"")
+
+    monkeypatch.setattr(manager, "run_ssh", fake_run_ssh)
+
+    test_res = manager.test_connection(
+        host="192.168.8.9",
+        usb_first=True,
+        port=2222,
+        user="root",
+        auth_mode="password",
+        password="sipeed",
+    )
+    assert test_res["ok"] is True
+    assert test_res["active_host"] == "192.168.8.9"
+    assert test_res["hostname"] == "maixcam2"
+
+    # 纯密码保存：密码仅驻留内存，config.local.yaml 严禁落盘密码，且保留 external_projects
+    upd_pw = manager.update_connection(
+        host="192.168.8.9",
+        usb_first=True,
+        port=2222,
+        user="root",
+        auth_mode="password",
+        password="sipeed",
+        install_key=False,
+    )
+    assert upd_pw["ok"] is True
+    assert upd_pw["has_password"] is True
+    assert "password" not in upd_pw
+    saved_doc = yaml.safe_load(local_yaml.read_text(encoding="utf-8"))
+    assert saved_doc["external_projects"][0]["id"] == "demo"
+    assert saved_doc["board"]["hosts"] == ["10.79.64.1", "192.168.8.9"]
+    assert saved_doc["board"]["port"] == 2222
+    assert "password" not in saved_doc["board"]
+    assert "sipeed" not in local_yaml.read_text(encoding="utf-8")
+
+    # 一键写入免密公钥：验证后自动升级为 key 模式并清空内存密码
+    upd_key = manager.update_connection(
+        host="192.168.8.9",
+        usb_first=True,
+        port=2222,
+        user="root",
+        auth_mode="password",
+        ssh_key_path=str(fake_priv),
+        install_key=True,
+    )
+    assert upd_key["ok"] is True
+    assert upd_key["key_installed"] is True
+    assert upd_key["auth_mode"] == "key"
+    assert upd_key["has_password"] is False
+    assert cfg.board.password == ""
+
 
 

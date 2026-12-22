@@ -429,7 +429,7 @@ class MaixCanvas:
         string_size = getattr(self._image_mod, "string_size", None)
         if callable(string_size):
             try:
-                sz = string_size(text, scale=scale, thickness=1, font=font_name)
+                sz = string_size(text, scale=scale, thickness=-1, font=font_name)
                 if hasattr(sz, "width") and hasattr(sz, "height"):
                     return int(sz.width()), int(sz.height())
                 if isinstance(sz, (tuple, list)) and len(sz) >= 2:
@@ -485,7 +485,7 @@ class MaixCanvas:
 
         col = self._color(color)
         try:
-            self._img.draw_string(draw_x, draw_y, render_text, col, scale=scale, thickness=1, font=font_name)
+            self._img.draw_string(draw_x, draw_y, render_text, col, scale=scale, thickness=-1, font=font_name)
         except TypeError:
             self._img.draw_string(draw_x, draw_y, render_text, col, scale=scale)
         if has_bolt:

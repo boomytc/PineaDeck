@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
 import shlex
 import time
 from collections.abc import Callable
@@ -32,7 +31,9 @@ from pinea_deck.board_ssh import (
     BoardCommandError,
     BoardConnectionError,
     BoardSSHManager,
+    build_ssh_base_args,
     prioritize_hosts,
+    ssh_askpass_env,
 )
 from pinea_deck.config import AppConfig
 
@@ -118,23 +119,11 @@ def build_mirror_ssh_args(
         remote_args.append("--once")
     remote_cmd = " ".join(shlex.quote(arg) for arg in remote_args)
 
-    cmd = [
-        "ssh",
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        f"ConnectTimeout={config.board.connect_timeout_s}",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "ServerAliveInterval=5",
-        "-o",
-        "ServerAliveCountMax=2",
-    ]
-    if config.board.ssh_key_path:
-        key_path = os.path.expanduser(config.board.ssh_key_path)
-        cmd.extend(["-i", key_path, "-o", "IdentitiesOnly=yes"])
+    cmd = build_ssh_base_args(
+        config.board,
+        disable_pty=True,
+        extra_options=("ServerAliveInterval=5", "ServerAliveCountMax=2"),
+    )
     cmd.extend(["--", f"{config.board.user}@{host}", remote_cmd])
     return cmd
 
@@ -194,19 +183,7 @@ def build_oneshot_input_ssh_args(config: AppConfig, host: str) -> list[str]:
         "      except OSError: pass\n"
     )
     remote_cmd = f"python3 -u -c {shlex.quote(inline)}"
-    cmd = [
-        "ssh",
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        f"ConnectTimeout={config.board.connect_timeout_s}",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-    ]
-    if config.board.ssh_key_path:
-        key_path = os.path.expanduser(config.board.ssh_key_path)
-        cmd.extend(["-i", key_path, "-o", "IdentitiesOnly=yes"])
+    cmd = build_ssh_base_args(config.board, disable_pty=True)
     cmd.extend(["--", f"{config.board.user}@{host}", remote_cmd])
     return cmd
 
@@ -451,22 +428,25 @@ class BoardMirrorHub:
                 if self._stopping or self._shutdown_called:
                     return
                 cmd = build_mirror_ssh_args(self._config, host, fps=self._fps, quality=self._quality)
-                try:
-                    proc = await self._subprocess_factory(
-                        *cmd,
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                except OSError as exc:
-                    errors.append(f"{host}: 无法启动 ssh ({exc})")
-                    continue
+                with ssh_askpass_env(self._config.board) as askpass_env:
+                    exec_kwargs: dict[str, Any] = {
+                        "stdin": asyncio.subprocess.PIPE,
+                        "stdout": asyncio.subprocess.PIPE,
+                        "stderr": asyncio.subprocess.PIPE,
+                    }
+                    if askpass_env is not None:
+                        exec_kwargs["env"] = askpass_env
+                    try:
+                        proc = await self._subprocess_factory(*cmd, **exec_kwargs)
+                    except OSError as exc:
+                        errors.append(f"{host}: 无法启动 ssh ({exc})")
+                        continue
 
-                self._proc = proc
-                self._active_host = host
-                self._bytes_window.clear()
-                received_any = await self._read_stream_loop(proc, host)
-                await self._terminate_proc()
+                    self._proc = proc
+                    self._active_host = host
+                    self._bytes_window.clear()
+                    received_any = await self._read_stream_loop(proc, host)
+                    await self._terminate_proc()
 
                 if self._stopping or self._shutdown_called:
                     return
@@ -728,23 +708,31 @@ class BoardMirrorHub:
             await self._run_oneshot_input(format_func_key_cmd(ms))
             return {"ok": True, "key": "func", "mode": clean_mode, "hold_ms": ms}
 
+    async def reconnect_if_running(self) -> None:
+        """热更新板端连接配置后，若当前有投屏流运行则温和终止旧进程触发按新配置重连。"""
+        if self._proc is not None and self._proc.returncode is None:
+            await self._terminate_proc()
+
     async def _run_oneshot_input(self, stdin_text: str) -> None:
         errors: list[str] = []
         for host in self._candidate_hosts():
             cmd = build_oneshot_input_ssh_args(self._config, host)
-            try:
-                proc = await self._subprocess_factory(
-                    *cmd,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                _, stderr = await asyncio.wait_for(proc.communicate(stdin_text.encode("ascii")), timeout=10.0)
-            except (TimeoutError, asyncio.TimeoutError):
-                errors.append(f"{host}: 输入注入超时")
-                continue
-            except OSError as exc:
-                raise BoardConnectionError(f"无法调用 ssh 注入输入: {exc}") from exc
+            with ssh_askpass_env(self._config.board) as askpass_env:
+                exec_kwargs: dict[str, Any] = {
+                    "stdin": asyncio.subprocess.PIPE,
+                    "stdout": asyncio.subprocess.PIPE,
+                    "stderr": asyncio.subprocess.PIPE,
+                }
+                if askpass_env is not None:
+                    exec_kwargs["env"] = askpass_env
+                try:
+                    proc = await self._subprocess_factory(*cmd, **exec_kwargs)
+                    _, stderr = await asyncio.wait_for(proc.communicate(stdin_text.encode("ascii")), timeout=10.0)
+                except (TimeoutError, asyncio.TimeoutError):
+                    errors.append(f"{host}: 输入注入超时")
+                    continue
+                except OSError as exc:
+                    raise BoardConnectionError(f"无法调用 ssh 注入输入: {exc}") from exc
             if proc.returncode == 0:
                 return
             err_msg = (stderr or b"").decode("utf-8", errors="replace").strip()
@@ -765,19 +753,22 @@ class BoardMirrorHub:
         errors: list[str] = []
         for host in self._candidate_hosts():
             cmd = build_mirror_ssh_args(self._config, host, fps=5, quality=clean_q, one_shot=True)
-            try:
-                proc = await self._subprocess_factory(
-                    *cmd,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=8.0)
-            except (TimeoutError, asyncio.TimeoutError):
-                errors.append(f"{host}: 截屏超时")
-                continue
-            except OSError as exc:
-                raise BoardConnectionError(f"无法调用 ssh 截屏: {exc}") from exc
+            with ssh_askpass_env(self._config.board) as askpass_env:
+                exec_kwargs: dict[str, Any] = {
+                    "stdin": asyncio.subprocess.DEVNULL,
+                    "stdout": asyncio.subprocess.PIPE,
+                    "stderr": asyncio.subprocess.PIPE,
+                }
+                if askpass_env is not None:
+                    exec_kwargs["env"] = askpass_env
+                try:
+                    proc = await self._subprocess_factory(*cmd, **exec_kwargs)
+                    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+                except (TimeoutError, asyncio.TimeoutError):
+                    errors.append(f"{host}: 截屏超时")
+                    continue
+                except OSError as exc:
+                    raise BoardConnectionError(f"无法调用 ssh 截屏: {exc}") from exc
 
             if proc.returncode == 0 and len(stdout) >= FRAME_HEADER_SIZE:
                 try:

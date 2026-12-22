@@ -3,24 +3,34 @@
 from __future__ import annotations
 
 import configparser
+import contextlib
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
 import shlex
+import shutil
+import stat
 import subprocess
 import tarfile
+import tempfile
 import threading
-from collections.abc import Iterable
+import time
+from collections.abc import Iterable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from pinea_deck.config import AppConfig, ExternalProjectConfig
+from pinea_deck.config import AppConfig, BoardConfig, ExternalProjectConfig, save_local_board_config
 from pinea_deck.telemetry import USB_BOARD_IP_PREFIXES, detect_server_endpoints
 
 APP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 MAIXAPP_PATH_RE = re.compile(r"/maixapp/apps/([A-Za-z0-9_.-]+)/")
+SSH_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+DEFAULT_USB_BOARD_HOST = "10.79.64.1"
+VALID_AUTH_MODES = frozenset({"key", "password"})
 IMMUTABLE_PROTECTED_APP_IDS = frozenset({"launcher", "settings", "app_store"})
 IMMUTABLE_PROTECTED_AUTHOR_KEYWORDS = ("sipeed", "modelbest", "neucrack")
 VALID_POWER_ACTIONS = frozenset({"poweroff", "reboot"})
@@ -53,6 +63,180 @@ def validate_app_id(app_id: str) -> str:
     if not APP_ID_RE.fullmatch(cleaned):
         raise ValueError(f"非法应用 ID: {app_id!r}")
     return cleaned
+
+
+def validate_board_host(raw_host: str) -> str:
+    """校验板端 IP 或主机名，防止 SSH 选项与命令注入。"""
+    cleaned = raw_host.strip()
+    if not cleaned or cleaned.startswith("-") or any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"非法设备地址: {raw_host!r}")
+    bare = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+    try:
+        ipaddress.ip_address(bare)
+        return bare
+    except ValueError:
+        pass
+    if HOSTNAME_RE.fullmatch(cleaned):
+        return cleaned
+    raise ValueError(f"非法设备地址: {raw_host!r}")
+
+
+def validate_board_port(raw_port: int) -> int:
+    """校验 SSH 端口号位于 1–65535。"""
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"非法端口号: {raw_port!r}") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"端口号超出合法范围 (1-65535): {port}")
+    return port
+
+
+def validate_board_user(raw_user: str) -> str:
+    """校验 SSH 账号名合法且不以 `-` 开头。"""
+    cleaned = raw_user.strip()
+    if not SSH_USER_RE.fullmatch(cleaned):
+        raise ValueError(f"非法用户名: {raw_user!r}")
+    return cleaned
+
+
+def validate_auth_mode(raw_mode: str) -> str:
+    """校验认证方式仅允许 `key` 或 `password`。"""
+    cleaned = raw_mode.strip().lower()
+    if cleaned not in VALID_AUTH_MODES:
+        raise ValueError(f"不支持的认证方式: {raw_mode!r}")
+    return cleaned
+
+
+def build_ssh_base_args(
+    board_cfg: BoardConfig,
+    *,
+    disable_pty: bool = False,
+    extra_options: Iterable[str] = (),
+) -> list[str]:
+    """根据 `BoardConfig` 构造安全的 SSH 基础参数（支持自定义端口、密钥与 ASKPASS 密码模式）。"""
+    use_password = board_cfg.auth_mode == "password" and bool(board_cfg.password)
+    cmd = ["ssh"]
+    if disable_pty:
+        cmd.append("-T")
+    cmd.extend(
+        [
+            "-o",
+            "BatchMode=no" if use_password else "BatchMode=yes",
+            "-o",
+            f"ConnectTimeout={board_cfg.connect_timeout_s}",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+        ]
+    )
+    if use_password:
+        cmd.extend(
+            [
+                "-o",
+                "NumberOfPasswordPrompts=1",
+                "-o",
+                "PreferredAuthentications=password,keyboard-interactive,publickey",
+            ]
+        )
+    for opt in extra_options:
+        cmd.extend(["-o", opt])
+    if int(board_cfg.port) != 22:
+        cmd.extend(["-p", str(int(board_cfg.port))])
+    if not use_password and board_cfg.ssh_key_path:
+        key_path = os.path.expanduser(board_cfg.ssh_key_path)
+        cmd.extend(["-i", key_path, "-o", "IdentitiesOnly=yes"])
+    return cmd
+
+
+@contextlib.contextmanager
+def ssh_askpass_env(board_cfg: BoardConfig) -> Iterator[dict[str, str] | None]:
+    """密码模式下通过 OpenSSH 原生 `SSH_ASKPASS` 传递密码（不进 argv、不落盘密码），密钥模式返回 None。"""
+    if not (board_cfg.auth_mode == "password" and board_cfg.password):
+        yield None
+        return
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="pinea_askpass_"))
+    try:
+        try:
+            os.chmod(tmp_dir, 0o700)
+        except OSError:
+            pass
+        if os.name == "nt":
+            script_path = tmp_dir / "askpass.cmd"
+            script_path.write_text("@echo off\r\necho %_PINEA_SSH_PASS%\r\n", encoding="utf-8")
+        else:
+            script_path = tmp_dir / "askpass.sh"
+            script_path.write_text('#!/bin/sh\nprintf \'%s\\n\' "$_PINEA_SSH_PASS"\n', encoding="utf-8")
+            os.chmod(script_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+
+        env = dict(os.environ)
+        env["_PINEA_SSH_PASS"] = board_cfg.password
+        env["SSH_ASKPASS"] = str(script_path)
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        env.setdefault("DISPLAY", "none")
+        yield env
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def discover_local_public_keys(preferred_key_path: str = "") -> list[dict[str, str]]:
+    """发现本机可用于一键免密的 SSH 公钥（仅读取 `.pub` 摘要，不触碰私钥内容）。"""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    if preferred_key_path.strip():
+        priv = Path(os.path.expanduser(preferred_key_path.strip()))
+        pub = priv if priv.suffix == ".pub" else Path(f"{priv}.pub")
+        if pub.is_file():
+            resolved = pub.resolve()
+            seen.add(resolved)
+            candidates.append(pub)
+
+    ssh_dir = Path.home() / ".ssh"
+    if ssh_dir.is_dir():
+        ordered_defaults = [ssh_dir / "id_ed25519.pub", ssh_dir / "id_rsa.pub"]
+        extra_pubs = sorted(ssh_dir.glob("*.pub"))
+        for pub in ordered_defaults + extra_pubs:
+            if not pub.is_file():
+                continue
+            resolved = pub.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            candidates.append(pub)
+
+    results: list[dict[str, str]] = []
+    for pub in candidates[:8]:
+        try:
+            first_line = pub.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0].strip()
+        except (OSError, IndexError):
+            continue
+        parts = first_line.split()
+        if len(parts) < 2 or not parts[0].startswith(("ssh-", "ecdsa-", "sk-")):
+            continue
+        priv_candidate = str(pub)[:-4] if str(pub).endswith(".pub") else ""
+        has_private = bool(priv_candidate and Path(priv_candidate).is_file())
+        display_priv = priv_candidate.replace(str(Path.home()), "~", 1) if priv_candidate else ""
+        results.append(
+            {
+                "pub_path": str(pub),
+                "private_path": display_priv if has_private else "",
+                "key_type": parts[0],
+                "comment": parts[2] if len(parts) >= 3 else pub.name,
+            }
+        )
+    return results
+
+
+def _resolve_public_key_line(preferred_key_path: str = "") -> tuple[str, str]:
+    """返回 `(public_key_line, private_key_display_path)` 供写入远端 authorized_keys。"""
+    keys = discover_local_public_keys(preferred_key_path)
+    if not keys:
+        raise FileNotFoundError("本机 ~/.ssh/ 下未找到可用的 .pub 公钥文件")
+    chosen = keys[0]
+    pub_path = Path(chosen["pub_path"])
+    line = pub_path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+    return line, chosen["private_path"]
 
 
 def normalize_app_order(app_ids: Iterable[str]) -> list[str]:
@@ -485,10 +669,17 @@ def create_board_archive(board_dir: Path) -> bytes:
     return buf.getvalue()
 
 
-def build_deploy_remote_script(apps_dir: str, telemetry_url: str) -> str:
-    """构造板端 staging 解包、保留 data/、更新 telemetry_url、原子替换与同步脚本。"""
+def build_deploy_remote_script(
+    apps_dir: str,
+    telemetry_url: str,
+    *,
+    fallback_urls: Iterable[str] = (),
+) -> str:
+    """构造板端 staging 解包、保留 data/、更新主/备遥测地址、原子替换与同步脚本。"""
     quoted_apps_dir = shlex.quote(apps_dir)
     quoted_url = shlex.quote(telemetry_url)
+    clean_fallbacks = [str(u).strip() for u in fallback_urls if str(u).strip() and str(u).strip() != telemetry_url]
+    quoted_fallbacks = shlex.quote(json.dumps(clean_fallbacks, ensure_ascii=False))
     return (
         "set -eu; "
         f"APPS_DIR={quoted_apps_dir}; "
@@ -496,6 +687,7 @@ def build_deploy_remote_script(apps_dir: str, telemetry_url: str) -> str:
         'STAGE="$APPS_DIR/.pinea_deck.staging.$$"; '
         'BACKUP="$APPS_DIR/.pinea_deck.prev.$$"; '
         f"TELEMETRY_URL={quoted_url}; "
+        f"FALLBACK_URLS={quoted_fallbacks}; "
         'cleanup() { rm -rf "$STAGE"; }; '
         "trap cleanup EXIT; "
         'mkdir -p "$STAGE"; '
@@ -506,7 +698,7 @@ def build_deploy_remote_script(apps_dir: str, telemetry_url: str) -> str:
         "fi; "
         'if [ -n "$TELEMETRY_URL" ]; then '
         "  python3 -c 'import json, os, sys\n"
-        "p, url = sys.argv[1], sys.argv[2]\n"
+        "p, url, fb_raw = sys.argv[1], sys.argv[2], sys.argv[3]\n"
         "d = {}\n"
         "if os.path.isfile(p):\n"
         "  try:\n"
@@ -515,13 +707,16 @@ def build_deploy_remote_script(apps_dir: str, telemetry_url: str) -> str:
         "    if isinstance(loaded, dict): d = loaded\n"
         "  except Exception: d = {}\n"
         "d[\"telemetry_url\"] = url\n"
+        "fbs = [u for u in json.loads(fb_raw) if isinstance(u, str) and u.strip() and u.strip() != url]\n"
+        "if fbs: d[\"fallback_urls\"] = fbs\n"
+        "else: d.pop(\"fallback_urls\", None)\n"
         "t = p + \".tmp\"\n"
         "with open(t, \"w\", encoding=\"utf-8\") as f:\n"
         "  json.dump(d, f, ensure_ascii=False, indent=2)\n"
         "  f.flush()\n"
         "  os.fsync(f.fileno())\n"
         "os.replace(t, p)\n' "
-        '"$STAGE/data/config.json" "$TELEMETRY_URL"; '
+        '"$STAGE/data/config.json" "$TELEMETRY_URL" "$FALLBACK_URLS"; '
         "fi; "
         'rm -rf "$BACKUP"; '
         'if [ -e "$TARGET" ]; then mv "$TARGET" "$BACKUP"; fi; '
@@ -908,24 +1103,31 @@ class BoardSSHManager:
         self._board_order_path = self._product_root / "storage" / "board_order.json"
         self._icon_sync_lock = threading.Lock()
         self._order_lock = threading.Lock()
+        self._conn_lock = threading.Lock()
         self._icon_index: dict[str, dict[str, str]] = {}
         self._last_active_host: str = ""
 
-    def build_ssh_cmd(self, host: str, remote_cmd: str) -> list[str]:
+    def _snapshot_board_config(self) -> BoardConfig:
+        with self._conn_lock:
+            b = self._config.board
+            return BoardConfig(
+                hosts=list(b.hosts),
+                port=int(b.port),
+                user=str(b.user),
+                auth_mode=str(b.auth_mode),
+                ssh_key_path=str(b.ssh_key_path),
+                password=str(b.password),
+                connect_timeout_s=int(b.connect_timeout_s),
+                apps_dir=str(b.apps_dir),
+                preinstalled_authors=list(b.preinstalled_authors),
+                protected_app_ids=list(b.protected_app_ids),
+            )
+
+    def build_ssh_cmd(self, host: str, remote_cmd: str, *, board_cfg: BoardConfig | None = None) -> list[str]:
         """组装无交互 SSH 命令参数，所有配置项严格隔离传入。"""
-        cmd = [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            f"ConnectTimeout={self._config.board.connect_timeout_s}",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-        ]
-        if self._config.board.ssh_key_path:
-            key_path = os.path.expanduser(self._config.board.ssh_key_path)
-            cmd.extend(["-i", key_path, "-o", "IdentitiesOnly=yes"])
-        cmd.extend(["--", f"{self._config.board.user}@{host}", remote_cmd])
+        cfg = board_cfg or self._snapshot_board_config()
+        cmd = build_ssh_base_args(cfg)
+        cmd.extend(["--", f"{cfg.user}@{host}", remote_cmd])
         return cmd
 
     def _run_ssh_on_host(
@@ -935,16 +1137,21 @@ class BoardSSHManager:
         *,
         stdin_bytes: bytes | None = None,
         timeout_s: int | None = None,
+        board_cfg: BoardConfig | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
-        cmd = self.build_ssh_cmd(host, remote_cmd)
-        effective_timeout = timeout_s if timeout_s is not None else max(8, self._config.board.connect_timeout_s + 8)
-        return subprocess.run(
-            cmd,
-            input=stdin_bytes,
-            capture_output=True,
-            timeout=effective_timeout,
-            check=False,
-        )
+        cfg = board_cfg or self._snapshot_board_config()
+        cmd = self.build_ssh_cmd(host, remote_cmd, board_cfg=cfg)
+        effective_timeout = timeout_s if timeout_s is not None else max(8, cfg.connect_timeout_s + 8)
+        with ssh_askpass_env(cfg) as askpass_env:
+            run_kwargs: dict[str, Any] = {
+                "input": stdin_bytes,
+                "capture_output": True,
+                "timeout": effective_timeout,
+                "check": False,
+            }
+            if askpass_env is not None:
+                run_kwargs["env"] = askpass_env
+            return subprocess.run(cmd, **run_kwargs)
 
     def run_ssh(
         self,
@@ -953,9 +1160,11 @@ class BoardSSHManager:
         stdin_bytes: bytes | None = None,
         timeout_s: int | None = None,
         host: str | None = None,
+        board_cfg: BoardConfig | None = None,
     ) -> tuple[str, subprocess.CompletedProcess[bytes]]:
         """按 USB 优先 → Wi-Fi 顺序执行远端命令；仅连接失败时回退下一主机。"""
-        candidates = [host] if host else prioritize_hosts(self._config.board.hosts)
+        cfg = board_cfg or self._snapshot_board_config()
+        candidates = [host] if host else prioritize_hosts(cfg.hosts)
         if not candidates:
             raise BoardConnectionError("未配置任何板端地址（board.hosts 为空）")
 
@@ -967,6 +1176,7 @@ class BoardSSHManager:
                     remote_cmd,
                     stdin_bytes=stdin_bytes,
                     timeout_s=timeout_s,
+                    board_cfg=cfg,
                 )
             except subprocess.TimeoutExpired:
                 conn_errors.append(f"{target_host}: SSH 连接或执行超时")
@@ -985,6 +1195,310 @@ class BoardSSHManager:
             raise BoardCommandError(f"板端命令执行失败 ({target_host}, exit={proc.returncode}): {stderr_text}")
 
         raise BoardConnectionError("无法连接松果 CAM：" + "；".join(conn_errors))
+
+    def _build_candidate_board_config(
+        self,
+        *,
+        host: str = "",
+        hosts: list[str] | None = None,
+        usb_first: bool = True,
+        port: int = 22,
+        user: str = "root",
+        auth_mode: str = "key",
+        ssh_key_path: str = "",
+        password: str | None = None,
+        keep_existing_password: bool = True,
+    ) -> BoardConfig:
+        current = self._snapshot_board_config()
+        clean_port = validate_board_port(port)
+        clean_user = validate_board_user(user)
+        clean_mode = validate_auth_mode(auth_mode)
+        clean_key = ssh_key_path.strip()
+
+        raw_hosts: list[str] = []
+        if hosts:
+            raw_hosts.extend(hosts)
+        if host.strip():
+            raw_hosts.append(host.strip())
+        normalized_hosts: list[str] = []
+        seen_hosts: set[str] = set()
+        if usb_first:
+            normalized_hosts.append(DEFAULT_USB_BOARD_HOST)
+            seen_hosts.add(DEFAULT_USB_BOARD_HOST)
+        for item in raw_hosts:
+            valid = validate_board_host(item)
+            if valid not in seen_hosts:
+                seen_hosts.add(valid)
+                normalized_hosts.append(valid)
+        if not normalized_hosts:
+            raise ValueError("请至少填写一个设备 IP 地址或开启 USB 优先")
+
+        resolved_password = ""
+        if clean_mode == "password":
+            if password is not None and password != "":
+                resolved_password = password
+            elif keep_existing_password and current.password:
+                resolved_password = current.password
+            else:
+                raise ValueError("密码认证模式请输入 SSH 登录密码")
+
+        return BoardConfig(
+            hosts=prioritize_hosts(normalized_hosts),
+            port=clean_port,
+            user=clean_user,
+            auth_mode=clean_mode,
+            ssh_key_path=clean_key,
+            password=resolved_password,
+            connect_timeout_s=current.connect_timeout_s,
+            apps_dir=current.apps_dir,
+            preinstalled_authors=list(current.preinstalled_authors),
+            protected_app_ids=list(current.protected_app_ids),
+        )
+
+    def get_connection_config(self) -> dict[str, Any]:
+        """返回脱敏后的当前板端连接参数与本机可用公钥摘要（严禁回传明文密码）。"""
+        cfg = self._snapshot_board_config()
+        non_usb_hosts = [h for h in cfg.hosts if not is_usb_host(h)]
+        usb_first = any(is_usb_host(h) for h in cfg.hosts)
+        return {
+            "hosts": list(cfg.hosts),
+            "lan_host": non_usb_hosts[0] if non_usb_hosts else "",
+            "usb_first": usb_first,
+            "port": int(cfg.port),
+            "user": cfg.user,
+            "auth_mode": cfg.auth_mode,
+            "ssh_key_path": cfg.ssh_key_path,
+            "has_password": bool(cfg.password),
+            "active_host": self._last_active_host,
+            "link_type": (
+                "usb" if (self._last_active_host and is_usb_host(self._last_active_host))
+                else ("wifi" if self._last_active_host else "offline")
+            ),
+            "local_public_keys": discover_local_public_keys(cfg.ssh_key_path),
+        }
+
+    def test_connection(
+        self,
+        *,
+        host: str = "",
+        hosts: list[str] | None = None,
+        usb_first: bool = True,
+        port: int = 22,
+        user: str = "root",
+        auth_mode: str = "key",
+        ssh_key_path: str = "",
+        password: str | None = None,
+    ) -> dict[str, Any]:
+        """使用临时连接配置测试连通性与往返延迟（不改动当前运行配置）。"""
+        candidate = self._build_candidate_board_config(
+            host=host,
+            hosts=hosts,
+            usb_first=usb_first,
+            port=port,
+            user=user,
+            auth_mode=auth_mode,
+            ssh_key_path=ssh_key_path,
+            password=password,
+            keep_existing_password=True,
+        )
+        t0 = time.monotonic()
+        active_host, proc = self.run_ssh(
+            "echo __PINEA_CONN_OK__; hostname 2>/dev/null || true",
+            timeout_s=max(6, candidate.connect_timeout_s + 4),
+            board_cfg=candidate,
+        )
+        latency_ms = int(round((time.monotonic() - t0) * 1000))
+        lines = [ln.strip() for ln in proc.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        remote_hostname = lines[1] if len(lines) >= 2 else ""
+        link_type = "usb" if is_usb_host(active_host) else "wifi"
+        return {
+            "ok": True,
+            "active_host": active_host,
+            "link_type": link_type,
+            "port": candidate.port,
+            "user": candidate.user,
+            "auth_mode": candidate.auth_mode,
+            "hostname": remote_hostname,
+            "latency_ms": latency_ms,
+            "message": f"连接成功 · {active_host}:{candidate.port} ({latency_ms} ms)",
+        }
+
+    def _install_local_public_key(self, board_cfg: BoardConfig) -> tuple[str, str]:
+        """将本机公钥幂等写入板端 `~/.ssh/authorized_keys`，返回 `(active_host, private_key_path)`。"""
+        pub_line, priv_display = _resolve_public_key_line(board_cfg.ssh_key_path)
+        install_py = (
+            "import os, sys\n"
+            "pub = sys.stdin.read().strip()\n"
+            "if not pub: sys.exit(2)\n"
+            "ssh_dir = os.path.expanduser('~/.ssh')\n"
+            "os.makedirs(ssh_dir, mode=0o700, exist_ok=True)\n"
+            "os.chmod(ssh_dir, 0o700)\n"
+            "auth = os.path.join(ssh_dir, 'authorized_keys')\n"
+            "existing = []\n"
+            "if os.path.isfile(auth):\n"
+            "  with open(auth, 'r', encoding='utf-8', errors='ignore') as f:\n"
+            "    existing = [ln.strip() for ln in f if ln.strip()]\n"
+            "if pub not in existing:\n"
+            "  with open(auth, 'a', encoding='utf-8') as f:\n"
+            "    if existing: f.write('\\n')\n"
+            "    f.write(pub + '\\n')\n"
+            "os.chmod(auth, 0o600)\n"
+            "try:\n"
+            "  os.sync()\n"
+            "except Exception:\n"
+            "  pass\n"
+        )
+        active_host, _ = self.run_ssh(
+            f"python3 -c {shlex.quote(install_py)}",
+            stdin_bytes=(pub_line + "\n").encode("utf-8"),
+            timeout_s=15,
+            board_cfg=board_cfg,
+        )
+        return active_host, priv_display
+
+    def update_connection(
+        self,
+        *,
+        host: str = "",
+        hosts: list[str] | None = None,
+        usb_first: bool = True,
+        port: int = 22,
+        user: str = "root",
+        auth_mode: str = "key",
+        ssh_key_path: str = "",
+        password: str | None = None,
+        install_key: bool = False,
+    ) -> dict[str, Any]:
+        """热更新板端连接配置、持久化非密字段到 `config.local.yaml`，可选一键写入免密公钥。"""
+        candidate = self._build_candidate_board_config(
+            host=host,
+            hosts=hosts,
+            usb_first=usb_first,
+            port=port,
+            user=user,
+            auth_mode=auth_mode,
+            ssh_key_path=ssh_key_path,
+            password=password,
+            keep_existing_password=True,
+        )
+
+        key_installed = False
+        if install_key and candidate.auth_mode == "password":
+            active_host, priv_display = self._install_local_public_key(candidate)
+            key_candidate = BoardConfig(
+                hosts=list(candidate.hosts),
+                port=candidate.port,
+                user=candidate.user,
+                auth_mode="key",
+                ssh_key_path=priv_display or candidate.ssh_key_path,
+                password="",
+                connect_timeout_s=candidate.connect_timeout_s,
+                apps_dir=candidate.apps_dir,
+                preinstalled_authors=list(candidate.preinstalled_authors),
+                protected_app_ids=list(candidate.protected_app_ids),
+            )
+            # 立即复验免密链路，确认真正生效后再切换并清空内存密码
+            self.run_ssh("true", host=active_host, timeout_s=10, board_cfg=key_candidate)
+            candidate = key_candidate
+            key_installed = True
+
+        with self._conn_lock:
+            target = self._config.board
+            target.hosts = list(candidate.hosts)
+            target.port = candidate.port
+            target.user = candidate.user
+            target.auth_mode = candidate.auth_mode
+            target.ssh_key_path = candidate.ssh_key_path
+            target.password = candidate.password
+            self._last_active_host = ""
+
+        save_local_board_config(self._product_root, candidate)
+        deck_synced = self.sync_deck_telemetry_endpoints()
+        info = self.get_connection_config()
+        info["ok"] = True
+        info["key_installed"] = key_installed
+        info["deck_synced"] = deck_synced
+        info["message"] = (
+            "已写入免密公钥并保存连接配置"
+            if key_installed
+            else (
+                "连接配置已更新（密码仅保存在当前会话内存）"
+                if candidate.auth_mode == "password"
+                else "连接配置已保存并生效"
+            )
+        )
+        return info
+
+    def _resolve_deck_endpoint_pair(self, active_host: str) -> tuple[str, list[str]]:
+        endpoints = self._server_endpoints()
+        usb_url = str(endpoints.get("usb") or "").strip()
+        lan_url = str(endpoints.get("lan") or "").strip()
+        if is_usb_host(active_host):
+            primary = usb_url or lan_url
+            fallbacks = [u for u in (lan_url,) if u and u != primary]
+        else:
+            primary = lan_url or usb_url
+            fallbacks = [u for u in (usb_url,) if u and u != primary]
+        return primary, fallbacks
+
+    def sync_deck_telemetry_endpoints(self, *, host: str | None = None) -> bool:
+        """若板端已安装 Pinea Deck 副屏，自动同步当前最新主/备采集地址（副屏 1s 内热切）。"""
+        endpoints = self._server_endpoints()
+        if not (endpoints.get("usb") or endpoints.get("lan")):
+            return False
+        try:
+            active_host, _ = self.run_ssh("true", host=host, timeout_s=8)
+        except BoardError:
+            return False
+
+        primary, fallbacks = self._resolve_deck_endpoint_pair(active_host)
+        if not primary:
+            return False
+        self._last_active_host = active_host
+        sync_py = (
+            "import json, os, sys\n"
+            "app_dir, url, fb_raw = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "if not os.path.isdir(app_dir): sys.exit(0)\n"
+            "data_dir = os.path.join(app_dir, 'data')\n"
+            "os.makedirs(data_dir, exist_ok=True)\n"
+            "p = os.path.join(data_dir, 'config.json')\n"
+            "d = {}\n"
+            "if os.path.isfile(p):\n"
+            "  try:\n"
+            "    with open(p, 'r', encoding='utf-8') as f:\n"
+            "      loaded = json.load(f)\n"
+            "    if isinstance(loaded, dict): d = loaded\n"
+            "  except Exception: d = {}\n"
+            "fbs = [u for u in json.loads(fb_raw) if isinstance(u, str) and u.strip() and u.strip() != url]\n"
+            "old_primary = str(d.get('telemetry_url') or '').strip()\n"
+            "if old_primary and old_primary != url and old_primary not in fbs:\n"
+            "  fbs.append(old_primary)\n"
+            "d['telemetry_url'] = url\n"
+            "if fbs: d['fallback_urls'] = fbs[:2]\n"
+            "else: d.pop('fallback_urls', None)\n"
+            "t = p + '.tmp'\n"
+            "with open(t, 'w', encoding='utf-8') as f:\n"
+            "  json.dump(d, f, ensure_ascii=False, indent=2)\n"
+            "  f.flush()\n"
+            "  os.fsync(f.fileno())\n"
+            "os.replace(t, p)\n"
+            "try:\n"
+            "  os.sync()\n"
+            "except Exception:\n"
+            "  pass\n"
+        )
+        deck_dir = f"{self._config.board.apps_dir.rstrip('/')}/pinea_deck"
+        cmd = (
+            f"python3 -c {shlex.quote(sync_py)} "
+            f"{shlex.quote(deck_dir)} "
+            f"{shlex.quote(primary)} "
+            f"{shlex.quote(json.dumps(fallbacks, ensure_ascii=False))}"
+        )
+        try:
+            self.run_ssh(cmd, host=active_host, timeout_s=10)
+            return True
+        except BoardError:
+            return False
 
     def _server_endpoints(self) -> dict[str, str]:
         return detect_server_endpoints(
@@ -1514,16 +2028,16 @@ class BoardSSHManager:
         """打包本地 `board/` 并原子部署到板端 `/maixapp/apps/pinea_deck`。"""
         board_dir = self._product_root / "board"
         archive_bytes = create_board_archive(board_dir)
-        endpoints = self._server_endpoints()
 
-        # 先探测活跃链路以匹配 USB/LAN 对应的本机 telemetry_url
+        # 先探测活跃链路以匹配 USB/LAN 对应的主/备本机 telemetry_url
         active_host, _ = self.run_ssh("true")
-        if is_usb_host(active_host):
-            telemetry_url = endpoints["usb"] or endpoints["lan"]
-        else:
-            telemetry_url = endpoints["lan"] or endpoints["usb"]
+        telemetry_url, fallback_urls = self._resolve_deck_endpoint_pair(active_host)
 
-        remote_cmd = build_deploy_remote_script(self._config.board.apps_dir, telemetry_url)
+        remote_cmd = build_deploy_remote_script(
+            self._config.board.apps_dir,
+            telemetry_url,
+            fallback_urls=fallback_urls,
+        )
         self.run_ssh(remote_cmd, stdin_bytes=archive_bytes, timeout_s=60, host=active_host)
         self._invalidate_cached_icons(["pinea_deck"], remove_files=False)
         order_preserved = self._reapply_saved_order_if_needed(

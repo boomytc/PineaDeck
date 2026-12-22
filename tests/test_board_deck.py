@@ -303,6 +303,46 @@ def test_client_history_window_and_nic_switching(tmp_path: Path, monkeypatch: py
     assert sync_count >= 2
 
 
+def test_client_dual_endpoint_fallback_and_config_hot_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(deck_client, "sync_filesystem", lambda: None)
+    cfg_path = tmp_path / "data" / "config.json"
+    save_config(
+        cfg_path,
+        DeckConfig(
+            telemetry_url="http://10.79.64.100:8895/api/telemetry",
+            fallback_urls=("http://192.168.1.14:8895/api/telemetry",),
+        ),
+    )
+
+    attempted: list[str] = []
+
+    def fake_fetcher(url: str, _timeout: float) -> dict[str, Any]:
+        attempted.append(url)
+        if "10.79.64.100" in url:
+            raise TimeoutError("usb unreachable")
+        return _sample_mac_payload(cpu_pct=31.0)
+
+    client = DeckClient(cfg_path, fetcher=fake_fetcher)
+    ok, _ = client.poll_once()
+    assert ok is True
+    assert attempted == [
+        "http://10.79.64.100:8895/api/telemetry",
+        "http://192.168.1.14:8895/api/telemetry",
+    ]
+    assert client.get_snapshot().telemetry_url == "http://192.168.1.14:8895/api/telemetry"
+
+    # 模拟桌面端经 SSH 外部原子更新 data/config.json -> 下一拍自动热重载新地址
+    save_config(cfg_path, DeckConfig(telemetry_url="http://192.168.9.99:8895/api/telemetry"))
+    attempted.clear()
+    ok2, _ = client.poll_once()
+    assert ok2 is True
+    assert attempted == ["http://192.168.9.99:8895/api/telemetry"]
+    assert client.get_snapshot().telemetry_url == "http://192.168.9.99:8895/api/telemetry"
+
+
 def test_normalize_legacy_pc_monitor_json() -> None:
     legacy_flat = {
         "hostname": "OldPC",
@@ -730,6 +770,7 @@ def test_maix_canvas_renders_and_avoids_emoji_tofu() -> None:
         def __init__(self, w: int, h: int, _fmt: Any = None) -> None:
             self.size = (w, h)
             self.strings: list[str] = []
+            self.string_thicknesses: list[int | None] = []
             self.lines: int = 0
             self.rects: int = 0
 
@@ -742,11 +783,14 @@ def test_maix_canvas_renders_and_avoids_emoji_tofu() -> None:
         def draw_circle(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
-        def draw_string(self, _x: int, _y: int, text: str, *_args: Any, **_kwargs: Any) -> None:
+        def draw_string(self, _x: int, _y: int, text: str, *_args: Any, **kwargs: Any) -> None:
             self.strings.append(text)
+            self.string_thicknesses.append(kwargs.get("thickness"))
 
         def draw_image(self, *_args: Any, **_kwargs: Any) -> None:
             pass
+
+    measured_thicknesses: list[int | None] = []
 
     class _FakeMaixImageMod:
         class Format:
@@ -756,7 +800,8 @@ def test_maix_canvas_renders_and_avoids_emoji_tofu() -> None:
         Image = _FakeImg
 
         @staticmethod
-        def string_size(text: str, **_kwargs: Any) -> tuple[int, int]:
+        def string_size(text: str, **kwargs: Any) -> tuple[int, int]:
+            measured_thicknesses.append(kwargs.get("thickness"))
             return (len(text) * 10, 18)
 
     canvas = MaixCanvas(SCREEN_W, SCREEN_H, image_mod=_FakeMaixImageMod)
@@ -768,6 +813,9 @@ def test_maix_canvas_renders_and_avoids_emoji_tofu() -> None:
     assert canvas.image.lines > 5
     assert all("⚡" not in s for s in canvas.image.strings)
     assert any("41%" in s for s in canvas.image.strings)
+    # MaixPy draw_string/string_size 必须使用 thickness=-1 实心填充字形，避免大字号出现镂空描边
+    assert canvas.image.string_thicknesses and all(t == -1 for t in canvas.image.string_thicknesses)
+    assert measured_thicknesses and all(t == -1 for t in measured_thicknesses)
 
 
 def test_board_manifest_and_minimalist_icon_assets() -> None:

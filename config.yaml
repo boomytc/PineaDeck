@@ -35,7 +35,9 @@ telemetry:
 board:
   hosts:
     - "10.79.64.1"
+  port: 22
   user: "root"
+  auth_mode: "key"
   ssh_key_path: ""
   connect_timeout_s: 4
   apps_dir: "/maixapp/apps"

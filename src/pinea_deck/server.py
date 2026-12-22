@@ -41,6 +41,18 @@ class AppsOrderResetRequest(BaseModel):
     reload_launcher: bool = True
 
 
+class BoardConnectionRequest(BaseModel):
+    host: str = Field(default="", max_length=255)
+    hosts: list[str] | None = Field(default=None, max_length=16)
+    usb_first: bool = True
+    port: int = Field(default=22, ge=1, le=65535)
+    user: str = Field(default="root", min_length=1, max_length=64)
+    auth_mode: str = Field(default="key", min_length=1, max_length=16)
+    ssh_key_path: str = Field(default="", max_length=512)
+    password: str | None = Field(default=None, max_length=256)
+    install_key: bool = False
+
+
 class TouchInputRequest(BaseModel):
     action: str = Field(..., min_length=1, max_length=16)
     x: float = 0.0
@@ -254,6 +266,49 @@ def create_app(
     @board_router.get("/status")
     def board_status() -> dict[str, Any]:
         return manager.get_status()
+
+    @board_router.get("/connection")
+    def board_get_connection() -> dict[str, Any]:
+        try:
+            return manager.get_connection_config()
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
+
+    @board_router.post("/connection/test")
+    def board_test_connection(payload: BoardConnectionRequest) -> dict[str, Any]:
+        try:
+            return manager.test_connection(
+                host=payload.host,
+                hosts=payload.hosts,
+                usb_first=payload.usb_first,
+                port=payload.port,
+                user=payload.user,
+                auth_mode=payload.auth_mode,
+                ssh_key_path=payload.ssh_key_path,
+                password=payload.password,
+            )
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
+
+    @board_router.put("/connection")
+    async def board_update_connection(payload: BoardConnectionRequest) -> dict[str, Any]:
+        try:
+            result = await asyncio.to_thread(
+                manager.update_connection,
+                host=payload.host,
+                hosts=payload.hosts,
+                usb_first=payload.usb_first,
+                port=payload.port,
+                user=payload.user,
+                auth_mode=payload.auth_mode,
+                ssh_key_path=payload.ssh_key_path,
+                password=payload.password,
+                install_key=payload.install_key,
+            )
+            await hub.reconnect_if_running()
+            return result
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
 
     @board_router.get("/apps")
     def board_apps() -> dict[str, Any]:

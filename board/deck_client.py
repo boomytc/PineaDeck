@@ -403,16 +403,33 @@ def normalize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
 @dataclass(frozen=True)
 class DeckConfig:
     telemetry_url: str = ""
+    fallback_urls: tuple[str, ...] = ()
     view_mode: str = "bento"
     pinned_nic: str = ""
 
-    def to_dict(self) -> dict[str, str]:
+    def candidate_urls(self) -> tuple[str, ...]:
+        """返回去重保序的候选采集地址列表（主地址优先，其后为备用地址）。"""
+        seen: set[str] = set()
+        result: list[str] = []
+        for raw in (self.telemetry_url, *self.fallback_urls):
+            cleaned = str(raw or "").strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+        return tuple(result)
+
+    def to_dict(self) -> dict[str, Any]:
         mode = self.view_mode if self.view_mode in VALID_VIEW_MODES else "bento"
-        return {
-            "telemetry_url": self.telemetry_url.strip(),
+        primary = self.telemetry_url.strip()
+        fallbacks = [u for u in self.candidate_urls() if u != primary]
+        payload: dict[str, Any] = {
+            "telemetry_url": primary,
             "view_mode": mode,
             "pinned_nic": self.pinned_nic.strip(),
         }
+        if fallbacks:
+            payload["fallback_urls"] = fallbacks
+        return payload
 
 
 @dataclass(frozen=True)
@@ -437,6 +454,7 @@ class DeckSnapshot:
 def load_config(config_path: Path) -> DeckConfig:
     """读取板端持久化配置，文件缺失或损坏时安全回退默认值。"""
     telemetry_url = ""
+    fallback_urls: list[str] = []
     view_mode = "bento"
     pinned_nic = ""
 
@@ -445,6 +463,12 @@ def load_config(config_path: Path) -> DeckConfig:
             payload = json.loads(config_path.read_text(encoding="utf-8"))
             if isinstance(payload, dict):
                 telemetry_url = str(payload.get("telemetry_url") or "").strip()
+                raw_fallbacks = payload.get("fallback_urls")
+                if isinstance(raw_fallbacks, list):
+                    for item in raw_fallbacks:
+                        u = str(item or "").strip()
+                        if u and u != telemetry_url and u not in fallback_urls:
+                            fallback_urls.append(u)
                 raw_mode = str(payload.get("view_mode") or "bento").strip().lower()
                 view_mode = raw_mode if raw_mode in VALID_VIEW_MODES else "bento"
                 pinned_nic = str(payload.get("pinned_nic") or "").strip()
@@ -458,6 +482,7 @@ def load_config(config_path: Path) -> DeckConfig:
 
     return DeckConfig(
         telemetry_url=telemetry_url,
+        fallback_urls=tuple(fallback_urls),
         view_mode=view_mode,
         pinned_nic=pinned_nic,
     )
@@ -535,7 +560,9 @@ class DeckClient:
         self._thread: threading.Thread | None = None
 
         self._config = load_config(self._config_path)
-        self._status = "connecting" if self._config.telemetry_url else "unconfigured"
+        self._config_sig = self._stat_config_sig()
+        self._active_url = self._config.telemetry_url
+        self._status = "connecting" if self._config.candidate_urls() else "unconfigured"
         self._connected = False
         self._last_error = ""
         self._last_ok_ts = 0.0
@@ -596,15 +623,53 @@ class DeckClient:
             return primary, available
         return (available[0] if available else ""), available
 
+    def _stat_config_sig(self) -> tuple[int, int] | None:
+        try:
+            st = self._config_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _reload_config_if_changed_locked(self) -> None:
+        """若外部（如桌面端 SSH）更新了 `data/config.json`，无感热加载最新采集地址。"""
+        sig = self._stat_config_sig()
+        if sig is None or sig == self._config_sig:
+            return
+        self._config_sig = sig
+        reloaded = load_config(self._config_path)
+        if reloaded == self._config:
+            return
+        old_urls = self._config.candidate_urls()
+        new_urls = reloaded.candidate_urls()
+        self._config = reloaded
+        if new_urls != old_urls:
+            self._url_generation += 1
+            self._active_url = reloaded.telemetry_url
+            self._backoff_index = 0
+            self._retry_in_s = BACKOFF_STEPS_S[0]
+            self._last_error = ""
+            if not new_urls:
+                self._connected = False
+                self._status = "unconfigured"
+                self._latest_data = None
+            else:
+                self._status = "connecting"
+        self._version += 1
+
     def poll_once(self) -> tuple[bool, float]:
-        """执行单次拉取并返回 (是否成功, 下次等待秒数)。"""
+        """执行单次拉取（支持主/备双地址自动回退与配置热重载）并返回 (是否成功, 下次等待秒数)。"""
         with self._lock:
-            url = self._config.telemetry_url
+            self._reload_config_if_changed_locked()
+            candidates = self._config.candidate_urls()
+            if self._active_url and self._active_url in candidates:
+                ordered_urls = (self._active_url, *[u for u in candidates if u != self._active_url])
+            else:
+                ordered_urls = candidates
             generation = self._url_generation
 
-        if not url:
+        if not ordered_urls:
             with self._lock:
-                if self._url_generation != generation or self._config.telemetry_url != url:
+                if self._url_generation != generation:
                     return False, 0.0
                 self._status = "unconfigured"
                 self._connected = False
@@ -613,26 +678,36 @@ class DeckClient:
                 self._retry_in_s = BACKOFF_STEPS_S[0]
             return False, BACKOFF_STEPS_S[0]
 
-        try:
-            raw = self._fetcher(url, self._timeout_s)
-            normalized = normalize_telemetry(raw)
-        except Exception as exc:
+        normalized: dict[str, Any] | None = None
+        matched_url = ""
+        last_exc: Exception | None = None
+        for candidate_url in ordered_urls:
+            try:
+                raw = self._fetcher(candidate_url, self._timeout_s)
+                normalized = normalize_telemetry(raw)
+                matched_url = candidate_url
+                break
+            except Exception as exc:
+                last_exc = exc
+
+        if normalized is None:
             with self._lock:
-                if self._url_generation != generation or self._config.telemetry_url != url:
+                if self._url_generation != generation:
                     return False, 0.0
                 wait_s = BACKOFF_STEPS_S[min(self._backoff_index, len(BACKOFF_STEPS_S) - 1)]
                 self._backoff_index = min(self._backoff_index + 1, len(BACKOFF_STEPS_S) - 1)
                 self._connected = False
                 self._status = "offline"
-                self._last_error = _format_fetch_error(exc)
+                self._last_error = _format_fetch_error(last_exc) if last_exc is not None else "连接失败"
                 self._retry_in_s = wait_s
                 self._version += 1
             return False, wait_s
 
         now = time.monotonic()
         with self._lock:
-            if self._url_generation != generation or self._config.telemetry_url != url:
+            if self._url_generation != generation:
                 return False, 0.0
+            self._active_url = matched_url
             self._latest_data = normalized
             self._connected = True
             self._status = "online"
@@ -673,13 +748,18 @@ class DeckClient:
 
         with self._lock:
             changed = cleaned != self._config.telemetry_url
+            # 扫码改地址时将旧地址留作备用，避免 USB/Wi-Fi 切回时丢失
+            prev_urls = [u for u in self._config.candidate_urls() if u and u != cleaned][:2] if cleaned else []
             new_config = DeckConfig(
                 telemetry_url=cleaned,
+                fallback_urls=tuple(prev_urls),
                 view_mode=self._config.view_mode,
                 pinned_nic=self._config.pinned_nic,
             )
             save_config(self._config_path, new_config)
+            self._config_sig = self._stat_config_sig()
             self._config = new_config
+            self._active_url = cleaned
             self._backoff_index = 0
             self._retry_in_s = BACKOFF_STEPS_S[0]
             self._last_error = ""
@@ -704,10 +784,12 @@ class DeckClient:
             if self._config.view_mode != mode:
                 new_config = DeckConfig(
                     telemetry_url=self._config.telemetry_url,
+                    fallback_urls=self._config.fallback_urls,
                     view_mode=mode,
                     pinned_nic=self._config.pinned_nic,
                 )
                 save_config(self._config_path, new_config)
+                self._config_sig = self._stat_config_sig()
                 self._config = new_config
                 self._version += 1
         return mode
@@ -725,10 +807,12 @@ class DeckClient:
             if self._config.pinned_nic != cleaned:
                 new_config = DeckConfig(
                     telemetry_url=self._config.telemetry_url,
+                    fallback_urls=self._config.fallback_urls,
                     view_mode=self._config.view_mode,
                     pinned_nic=cleaned,
                 )
                 save_config(self._config_path, new_config)
+                self._config_sig = self._stat_config_sig()
                 self._config = new_config
                 self._version += 1
         return cleaned
@@ -746,10 +830,12 @@ class DeckClient:
                 next_nic = available[0]
             new_config = DeckConfig(
                 telemetry_url=self._config.telemetry_url,
+                fallback_urls=self._config.fallback_urls,
                 view_mode=self._config.view_mode,
                 pinned_nic=next_nic,
             )
             save_config(self._config_path, new_config)
+            self._config_sig = self._stat_config_sig()
             self._config = new_config
             self._version += 1
             return next_nic
@@ -761,7 +847,7 @@ class DeckClient:
             rx_hist = tuple(self._nic_rx_history.get(active_nic, ())) if active_nic else ()
             tx_hist = tuple(self._nic_tx_history.get(active_nic, ())) if active_nic else ()
             return DeckSnapshot(
-                telemetry_url=self._config.telemetry_url,
+                telemetry_url=self._active_url or self._config.telemetry_url,
                 view_mode=self._config.view_mode,
                 pinned_nic=self._config.pinned_nic,
                 status=self._status,
