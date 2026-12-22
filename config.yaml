@@ -1,0 +1,74 @@
+server:
+  host: "0.0.0.0"
+  port: 8895
+
+telemetry:
+  interval_s: 1.0
+  host_label: ""
+  ignored_nic_prefixes:
+    - "lo"
+    - "utun"
+    - "awdl"
+    - "llw"
+    - "bridge"
+    - "anpi"
+    - "gif"
+    - "stf"
+    - "ap"
+    - "nan"
+    - "veth"
+    - "docker"
+    - "br-"
+    - "vmnet"
+    - "vmware"
+  ignored_ip_prefixes:
+    - "127."
+    - "169.254."
+    - "10.79.64."
+    - "10.79.63."
+  preferred_nic_prefixes:
+    - "en"
+    - "eth"
+    - "wlan"
+    - "wl"
+
+board:
+  hosts:
+    - "10.79.64.1"
+  user: "root"
+  ssh_key_path: ""
+  connect_timeout_s: 4
+  apps_dir: "/maixapp/apps"
+  preinstalled_authors:
+    - "Sipeed"
+    - "Sipeed Ltd"
+    - "ModelBest"
+    - "neucrack"
+  protected_app_ids:
+    - "launcher"
+    - "settings"
+    - "app_store"
+    - "camera"
+    - "gallery"
+    - "find_blobs"
+    - "detector"
+    - "classifier"
+    - "face_detector"
+    - "pose_detector"
+    - "yolo11"
+    - "yolov8"
+    - "yolov5"
+    - "ocr"
+    - "qrcode"
+    - "speech"
+    - "usb_cam"
+    - "rtmp"
+    - "rtsp"
+    - "terminal"
+    - "file_manager"
+    - "wifi"
+    - "modelbest"
+    - "minicpm"
+    - "pc_monitor"
+
+external_projects: []

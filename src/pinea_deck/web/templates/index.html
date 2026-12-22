@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Pinea Deck · 副屏与板端管控台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="28" height="28" fill="none">
+            <rect x="2" y="2" width="10.5" height="10.5" rx="2.5" fill="#38BDF8" fill-opacity="0.22" stroke="#38BDF8" stroke-width="1.6"/>
+            <rect x="15.5" y="2" width="10.5" height="10.5" rx="2.5" fill="#34D399" fill-opacity="0.22" stroke="#34D399" stroke-width="1.6"/>
+            <rect x="2" y="15.5" width="10.5" height="10.5" rx="2.5" fill="#171C26" stroke="#354156" stroke-width="1.6"/>
+            <rect x="15.5" y="15.5" width="10.5" height="10.5" rx="2.5" fill="#FBBF24" fill-opacity="0.18" stroke="#FBBF24" stroke-width="1.6"/>
+          </svg>
+        </span>
+        <div class="brand-copy">
+          <h1 class="brand-title">Pinea Deck</h1>
+          <p class="brand-subtitle">松果 CAM 2.4″ 副屏与板端管控工作台</p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="status-cluster">
+          <span id="board-conn-badge" class="pill pill-muted" data-state="checking">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="board-conn-text">检测连接中…</span>
+          </span>
+          <span id="board-sync-time" class="sync-stamp" title="最近一次板端状态刷新时间">--:--:--</span>
+        </div>
+
+        <div class="power-actions" role="group" aria-label="刷新与安全电源操作">
+          <button type="button" id="btn-refresh" class="btn btn-secondary">
+            刷新状态
+          </button>
+          <button type="button" id="btn-reboot" class="btn btn-warn-outline" disabled>
+            安全重启
+          </button>
+          <button type="button" id="btn-poweroff" class="btn btn-danger-outline" disabled>
+            软关机
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <section class="overview-grid" aria-label="板端与本机实时状态总览">
+        <!-- 松果 CAM 健康卡片 -->
+        <article id="board-health-card" class="surface-card health-card" aria-labelledby="board-health-heading">
+          <div class="card-header">
+            <div class="card-heading-group">
+              <h2 id="board-health-heading" class="card-title">松果 CAM 状态</h2>
+              <span id="board-link-tag" class="meta-chip">未连接</span>
+            </div>
+            <div class="card-header-actions">
+              <span class="fg-indicator">
+                <span class="fg-label">前台</span>
+                <code id="board-fg-app" class="mono-pill">--</code>
+              </span>
+              <button type="button" id="btn-stop-fg" class="btn btn-sm btn-secondary" disabled>
+                回桌面
+              </button>
+            </div>
+          </div>
+
+          <div id="board-offline-banner" class="alert-banner alert-danger" hidden role="status">
+            <strong class="alert-title">板端当前离线</strong>
+            <span id="board-offline-reason" class="alert-text">无法通过 SSH 连接开发板，请检查 USB 线缆或局域网供电状态。</span>
+          </div>
+
+          <div class="bento-quad">
+            <div class="bento-tile">
+              <div class="tile-top">
+                <span class="tile-label">OS 内存</span>
+                <span id="board-os-mem-pct" class="tile-value tone-neutral">--%</span>
+              </div>
+              <div class="meter-track" aria-hidden="true">
+                <div id="board-os-mem-bar" class="meter-fill" style="width: 0%"></div>
+              </div>
+              <div class="tile-foot">
+                <span id="board-os-mem-detail" class="tile-sub">-- / -- MB</span>
+                <span id="board-os-mem-avail" class="tile-sub">可用 -- MB</span>
+              </div>
+            </div>
+
+            <div class="bento-tile">
+              <div class="tile-top">
+                <span class="tile-label">AX630C CMM 池</span>
+                <span id="board-cmm-pct" class="tile-value tone-cyan">--%</span>
+              </div>
+              <div class="meter-track" aria-hidden="true">
+                <div id="board-cmm-bar" class="meter-fill fill-cyan" style="width: 0%"></div>
+              </div>
+              <div class="tile-foot">
+                <span id="board-cmm-detail" class="tile-sub">-- / -- MB</span>
+                <span id="board-cmm-free" class="tile-sub">空闲 -- MB</span>
+              </div>
+            </div>
+
+            <div class="bento-tile">
+              <div class="tile-top">
+                <span class="tile-label">芯片温度 &amp; 忙锁</span>
+                <span id="board-temp-value" class="tile-value tone-neutral">-- °C</span>
+              </div>
+              <div class="busy-lock-row">
+                <span class="tile-sub">AI 忙锁</span>
+                <span id="board-busy-badge" class="pill pill-sm pill-muted">未知</span>
+              </div>
+              <div class="tile-foot">
+                <span id="board-busy-path" class="tile-sub mono-text">/maixapp/modelbest/run/busy</span>
+              </div>
+            </div>
+
+            <div class="bento-tile">
+              <div class="tile-top">
+                <span class="tile-label">板载存储 (/)</span>
+                <span id="board-disk-pct" class="tile-value tone-neutral">--%</span>
+              </div>
+              <div class="meter-track" aria-hidden="true">
+                <div id="board-disk-bar" class="meter-fill" style="width: 0%"></div>
+              </div>
+              <div class="tile-foot">
+                <span id="board-disk-avail" class="tile-sub">剩余 --</span>
+                <span id="board-disk-detail" class="tile-sub">-- / --</span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 本机实时推送卡片（2.4″ 副屏同源预览） -->
+        <article id="telemetry-card" class="surface-card telemetry-card" aria-labelledby="telemetry-heading">
+          <div class="card-header">
+            <div class="card-heading-group">
+              <h2 id="telemetry-heading" class="card-title">本机实时推送</h2>
+              <span id="tele-host-tag" class="meta-chip">--</span>
+            </div>
+            <div class="card-header-actions">
+              <span id="tele-poll-badge" class="pill pill-sm pill-ok">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span>2.4″ 同源 · 2s</span>
+              </span>
+            </div>
+          </div>
+
+          <div id="tele-error-banner" class="alert-banner alert-warn" hidden role="status">
+            <strong class="alert-title">遥测拉取异常</strong>
+            <span id="tele-error-text" class="alert-text">等待本地采集服务恢复响应…</span>
+          </div>
+
+          <div class="bento-quad">
+            <div class="bento-tile">
+              <div class="tile-top">
+                <span class="tile-label">CPU</span>
+                <span id="tele-cpu-pct" class="tile-value tone-green">--%</span>
+              </div>
+              <div id="tele-cpu-cores" class="core-bars" aria-label="各逻辑核心占用分布"></div>
+              <div class="tile-foot">
+                <span id="tele-cpu-count" class="tile-sub">-- 核</span>
+                <span id="tele-cpu-load" class="tile-sub mono-text">Load -- / -- / --</span>
+              </div>
+            </div>
+
+            <div class="bento-tile">
+              <div class="tile-top">
+                <span class="tile-label">内存 &amp; Swap</span>
+                <span id="tele-mem-pct" class="tile-value tone-green">--%</span>
+              </div>
+              <div class="meter-track" aria-hidden="true">
+                <div id="tele-mem-bar" class="meter-fill" style="width: 0%"></div>
+              </div>
+              <div class="tile-foot">
+                <span id="tele-mem-detail" class="tile-sub">-- / -- GB</span>
+              </div>
+              <div class="swap-row">
+                <span id="tele-swap-label" class="tile-sub">Swap --</span>
+                <div class="meter-track meter-track-thin" aria-hidden="true">
+                  <div id="tele-swap-bar" class="meter-fill fill-amber" style="width: 0%"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="bento-tile">
+              <div class="tile-top">
+                <span class="tile-label">主网卡</span>
+                <code id="tele-net-nic" class="mono-pill">--</code>
+              </div>
+              <div class="net-speeds">
+                <div class="net-speed-row">
+                  <span class="net-dir dir-tx" aria-label="上传速率">↑</span>
+                  <span id="tele-net-tx" class="net-rate tone-cyan">--</span>
+                </div>
+                <div class="net-speed-row">
+                  <span class="net-dir dir-rx" aria-label="下载速率">↓</span>
+                  <span id="tele-net-rx" class="net-rate tone-green">--</span>
+                </div>
+              </div>
+              <div class="tile-foot">
+                <span id="tele-net-ip" class="tile-sub mono-text">IP --</span>
+              </div>
+            </div>
+
+            <div class="bento-tile">
+              <div class="tile-top">
+                <span id="tele-disk-title" class="tile-label">磁盘 &amp; 电池</span>
+                <span id="tele-disk-pct" class="tile-value tone-neutral">--%</span>
+              </div>
+              <div class="meter-track" aria-hidden="true">
+                <div id="tele-disk-bar" class="meter-fill" style="width: 0%"></div>
+              </div>
+              <div class="tile-foot">
+                <span id="tele-disk-free" class="tile-sub">剩余 --</span>
+                <span id="tele-disk-total" class="tile-sub">共 --</span>
+              </div>
+              <div class="battery-row">
+                <span class="tile-sub">电源</span>
+                <span id="tele-battery" class="tile-sub-strong">--</span>
+              </div>
+              <div id="tele-extra-row" class="extra-row" hidden>
+                <span id="tele-extra-text" class="tile-sub mono-text"></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="endpoints-box" aria-label="板端采集地址">
+            <span class="endpoints-heading">板端采集地址</span>
+            <div class="endpoint-list">
+              <div class="endpoint-item">
+                <span class="endpoint-tag">USB</span>
+                <code id="endpoint-usb" class="endpoint-url">等待探测…</code>
+                <span class="copy-wrap">
+                  <button type="button" class="btn btn-xs btn-ghost copy-btn" data-copy-target="endpoint-usb" aria-label="复制 USB 采集地址">
+                    复制
+                  </button>
+                  <span class="copy-tip" role="status"></span>
+                </span>
+              </div>
+              <div class="endpoint-item">
+                <span class="endpoint-tag">局域网</span>
+                <code id="endpoint-lan" class="endpoint-url">等待探测…</code>
+                <span class="copy-wrap">
+                  <button type="button" class="btn btn-xs btn-ghost copy-btn" data-copy-target="endpoint-lan" aria-label="复制局域网采集地址">
+                    复制
+                  </button>
+                  <span class="copy-tip" role="status"></span>
+                </span>
+              </div>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- 板端应用管理台 -->
+      <section class="surface-card apps-workspace" aria-labelledby="apps-workspace-heading">
+        <div class="workspace-head">
+          <div class="card-heading-group">
+            <h2 id="apps-workspace-heading" class="card-title">板端应用管理台</h2>
+            <span id="apps-summary-chip" class="meta-chip">等待读取应用列表…</span>
+          </div>
+        </div>
+
+        <div class="quick-actions-bar" aria-label="板端快捷部署与清理动作">
+          <div class="quick-actions-primary">
+            <button type="button" id="btn-deploy-deck" class="btn btn-primary" disabled>
+              一键部署并启动 Pinea Deck 副屏
+            </button>
+            <div id="external-projects-bar" class="external-projects-bar" aria-label="外部登记项目部署" hidden></div>
+          </div>
+          <div class="quick-actions-danger">
+            <button type="button" id="btn-cleanup-custom" class="btn btn-danger" disabled>
+              归还前一键清理自建应用
+            </button>
+          </div>
+        </div>
+
+        <div class="apps-toolbar">
+          <div id="app-tablist" class="app-tablist" role="tablist" aria-label="板端应用分组">
+            <button
+              type="button"
+              id="tab-custom"
+              class="tab-btn"
+              role="tab"
+              data-group="custom"
+              aria-selected="true"
+              tabindex="0"
+            >
+              <span>自建应用</span>
+              <span id="count-custom" class="tab-count">0</span>
+            </button>
+            <button
+              type="button"
+              id="tab-modelbest"
+              class="tab-btn"
+              role="tab"
+              data-group="modelbest"
+              aria-selected="false"
+              tabindex="-1"
+            >
+              <span>面壁套件</span>
+              <span id="count-modelbest" class="tab-count">0</span>
+            </button>
+            <button
+              type="button"
+              id="tab-sipeed"
+              class="tab-btn"
+              role="tab"
+              data-group="sipeed"
+              aria-selected="false"
+              tabindex="-1"
+            >
+              <span>Sipeed 预装</span>
+              <span id="count-sipeed" class="tab-count">0</span>
+            </button>
+          </div>
+
+          <div class="search-field">
+            <label for="app-search-input" class="sr-only">搜索板端应用</label>
+            <input
+              type="search"
+              id="app-search-input"
+              class="search-input"
+              placeholder="搜索应用名称、ID 或作者…"
+              autocomplete="off"
+              spellcheck="false"
+            >
+          </div>
+        </div>
+
+        <div class="panels-stage">
+          <div id="panel-custom" role="tabpanel" aria-labelledby="tab-custom">
+            <div id="grid-custom" class="app-grid"></div>
+          </div>
+          <div id="panel-modelbest" role="tabpanel" aria-labelledby="tab-modelbest" hidden>
+            <div id="grid-modelbest" class="app-grid"></div>
+          </div>
+          <div id="panel-sipeed" role="tabpanel" aria-labelledby="tab-sipeed" hidden>
+            <div id="grid-sipeed" class="app-grid"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 底部紧凑操作日志条 -->
+    <footer class="log-bar" aria-label="操作日志">
+      <div class="log-bar-head">
+        <div class="log-latest">
+          <span class="log-badge">操作日志</span>
+          <span id="log-latest-dot" class="status-dot dot-muted" aria-hidden="true"></span>
+          <span id="log-latest-text" class="log-latest-text">工作台已就绪，正在同步板端与遥测状态…</span>
+        </div>
+        <div class="log-bar-actions">
+          <span id="log-count" class="meta-chip">0 条</span>
+          <button type="button" id="btn-toggle-log" class="btn btn-xs btn-ghost" aria-expanded="false" aria-controls="log-drawer">
+            展开日志
+          </button>
+          <button type="button" id="btn-clear-log" class="btn btn-xs btn-ghost">
+            清空
+          </button>
+        </div>
+      </div>
+      <ol id="log-drawer" class="log-drawer" hidden></ol>
+    </footer>
+  </div>
+
+  <!-- Toast 通知区 -->
+  <div id="toast-region" class="toast-region" role="region" aria-label="操作通知"></div>
+  <div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- 原生安全二次确认弹窗 -->
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message" closedby="closerequest">
+    <form method="dialog" class="dialog-card">
+      <div class="dialog-header">
+        <span id="confirm-badge" class="pill pill-sm pill-danger">高风险确认</span>
+        <h2 id="confirm-title" class="dialog-title">确认执行操作</h2>
+      </div>
+      <p id="confirm-message" class="dialog-message"></p>
+      <p id="confirm-detail" class="dialog-detail" hidden></p>
+      <div class="dialog-actions">
+        <button type="submit" id="confirm-cancel-btn" class="btn btn-secondary" value="cancel" autofocus>
+          取消
+        </button>
+        <button type="submit" id="confirm-ok-btn" class="btn btn-danger" value="confirm">
+          确认执行
+        </button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
