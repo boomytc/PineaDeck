@@ -1,0 +1,60 @@
+id: sys_monitor
+name: 系统监控副屏
+version: "0.2.0"
+author: PineaDeck
+description: 跨平台主机 CPU、内存、网卡、磁盘与 GPU 实时采集，配套 2.4″ 深色 Bento 副屏与大时钟
+
+board:
+  dir: board
+  app_id: sys_monitor
+  bundle_sdk: true
+
+host:
+  entry: host/plugin.py
+  endpoint_path: /api/plugins/sys_monitor/telemetry
+  auto_sync_endpoint: true
+
+settings_schema:
+  - key: interval_s
+    label: 采集周期（秒）
+    type: number
+    default: 1.0
+    min: 0.5
+    max: 10.0
+    step: 0.5
+    description: 主机后台性能快照的采样间隔
+  - key: host_label
+    label: 主机显示名
+    type: string
+    default: ""
+    placeholder: 留空自动使用系统主机名
+    description: 显示在板端副屏左上角与工作台摘要中的名称
+  - key: preferred_nic_prefixes
+    label: 优先物理网卡前缀
+    type: string_list
+    default:
+      - en
+      - eth
+      - wlan
+      - wl
+    description: 无流量时按此前缀顺序选出默认主网卡
+  - key: ignored_nic_prefixes
+    label: 忽略虚拟网卡前缀
+    type: string_list
+    default:
+      - lo
+      - utun
+      - awdl
+      - llw
+      - bridge
+      - anpi
+      - gif
+      - stf
+      - ap
+      - nan
+      - veth
+      - docker
+      - br-
+      - vmnet
+      - vmware
+    description: 过滤回环与虚拟网卡，仅展示真实物理吞吐

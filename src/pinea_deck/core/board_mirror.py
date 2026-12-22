@@ -27,7 +27,7 @@ from pinea_deck.board_mirror_agent import (
     format_touch_up_cmd,
     unpack_frame_header,
 )
-from pinea_deck.board_ssh import (
+from pinea_deck.core.board_ssh import (
     BoardCommandError,
     BoardConnectionError,
     BoardSSHManager,

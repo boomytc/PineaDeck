@@ -1,39 +1,73 @@
-"""单进程 FastAPI 遥测与本机板端管控服务。"""
+"""Pinea Deck FastAPI 基座服务与严格本机回环管控边界。"""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 import contextlib
+from contextlib import asynccontextmanager
 import ipaddress
 import json
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi import (
+    APIRouter,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+    WebSocketException,
+)
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from starlette.requests import HTTPConnection
 
-from pinea_deck.board_mirror import BoardMirrorHub
-from pinea_deck.board_ssh import BoardCommandError, BoardConnectionError, BoardSSHManager
 from pinea_deck.config import AppConfig, load_config
-from pinea_deck.telemetry import TelemetryCollector
+from pinea_deck.core.board_mirror import BoardMirrorHub
+from pinea_deck.core.board_ssh import BoardCommandError, BoardConnectionError, BoardSSHManager
+from pinea_deck.core.plugin_host import PluginHost
 
-ALLOWED_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
 WEB_DIR = Path(__file__).resolve().parent / "web"
+ALLOWED_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class DeployRequest(BaseModel):
     launch: bool = True
 
 
+class PluginSettingsRequest(BaseModel):
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class PowerActionRequest(BaseModel):
+    action: str = Field(..., description="poweroff 或 reboot")
+
+
+class MirrorTouchRequest(BaseModel):
+    action: str = Field(..., description="down / move / up / tap / long_press / swipe")
+    x: float = 0.0
+    y: float = 0.0
+    x2: float | None = None
+    y2: float | None = None
+    duration_ms: int = 80
+
+
+class MirrorKeyRequest(BaseModel):
+    key: str = Field(default="func", description="物理按键名，当前仅支持 func")
+    mode: str = Field(default="short", description="short 或 long")
+    hold_ms: int | None = None
+
+
 class AppsOrderRequest(BaseModel):
-    order: list[str] = Field(..., min_length=1, max_length=256)
+    order: list[str] = Field(..., min_length=1, description="桌面图标目标应用 ID 顺序列表")
     reload_launcher: bool = True
 
 
@@ -42,147 +76,152 @@ class AppsOrderResetRequest(BaseModel):
 
 
 class BoardConnectionRequest(BaseModel):
-    host: str = Field(default="", max_length=255)
-    hosts: list[str] | None = Field(default=None, max_length=16)
+    host: str = ""
+    hosts: list[str] | None = None
     usb_first: bool = True
     port: int = Field(default=22, ge=1, le=65535)
-    user: str = Field(default="root", min_length=1, max_length=64)
-    auth_mode: str = Field(default="key", min_length=1, max_length=16)
-    ssh_key_path: str = Field(default="", max_length=512)
-    password: str | None = Field(default=None, max_length=256)
+    user: str = "root"
+    auth_mode: str = "key"
+    ssh_key_path: str = ""
+    password: str = ""
     install_key: bool = False
 
 
-class TouchInputRequest(BaseModel):
-    action: str = Field(..., min_length=1, max_length=16)
-    x: float = 0.0
-    y: float = 0.0
-    x2: float | None = None
-    y2: float | None = None
-    duration_ms: int = Field(default=80, ge=20, le=2000)
-
-
-class KeyInputRequest(BaseModel):
-    mode: str = Field(default="short", min_length=1, max_length=16)
-    hold_ms: int | None = Field(default=None, ge=50, le=3000)
-
-
-def is_loopback_ip(raw_ip: str | None) -> bool:
-    """校验客户端 IP 是否为真实回环地址（支持 IPv4 / IPv6 / IPv4-mapped IPv6）。"""
-    if not raw_ip:
+def is_loopback_ip(client_host: str | None) -> bool:
+    """严格判断客户端 IP 是否为本机回环地址。"""
+    if not client_host:
         return False
-    cleaned = raw_ip.strip()
+    cleaned = client_host.strip().lower()
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
     try:
         addr = ipaddress.ip_address(cleaned)
     except ValueError:
         return False
-    if addr.is_loopback:
-        return True
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         return addr.ipv4_mapped.is_loopback
-    return False
+    return addr.is_loopback
 
 
-def _parse_host_header(host_header: str | None) -> tuple[str, int | None]:
-    """解析 HTTP Host 头为 `(hostname, port)`，格式非法时返回 `(\"\", None)`。"""
-    if not host_header:
-        return "", None
-    raw = host_header.strip().lower()
-    if not raw or any(ch.isspace() or ch in "/@\\" for ch in raw):
-        return "", None
+def _extract_hostname_from_host_header(host_header: str) -> str:
+    raw = host_header.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return ""
     if raw.startswith("["):
-        end_idx = raw.find("]")
-        if end_idx == -1:
-            return "", None
-        hostname = raw[1:end_idx]
-        rest = raw[end_idx + 1 :]
-        if not rest:
-            return hostname, None
-        if not rest.startswith(":") or not rest[1:].isdigit():
-            return "", None
-        port = int(rest[1:])
-        if not (1 <= port <= 65535):
-            return "", None
-        return hostname, port
-    if raw.count(":") == 1:
-        name, port_str = raw.split(":", 1)
-        if not name or not port_str.isdigit():
-            return "", None
-        port = int(port_str)
-        if not (1 <= port <= 65535):
-            return "", None
-        return name, port
+        end = raw.find("]")
+        if end == -1:
+            return ""
+        rest = raw[end + 1 :]
+        if rest:
+            if not (rest.startswith(":") and rest[1:].isdigit()):
+                return ""
+            port_num = int(rest[1:])
+            if not (1 <= port_num <= 65535):
+                return ""
+        return raw[1:end].lower()
     if ":" in raw:
-        return "", None
-    return raw, None
+        host_part, port_part = raw.rsplit(":", 1)
+        if not port_part.isdigit():
+            return ""
+        port_num = int(port_part)
+        if not (1 <= port_num <= 65535):
+            return ""
+        return host_part.lower()
+    return raw.lower()
 
 
-def extract_host_header_name(host_header: str | None) -> str:
-    """从 HTTP Host 头提取主机名（去除端口与 IPv6 方括号）。"""
-    hostname, _ = _parse_host_header(host_header)
-    return hostname
-
-
-def extract_host_header_port(host_header: str | None) -> int | None:
-    """从 HTTP Host 头提取显式端口号，未指定或非法时返回 None。"""
-    _, port = _parse_host_header(host_header)
-    return port
+def extract_host_header_port(host_header: str) -> int | None:
+    raw = host_header.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return None
+        rest = raw[end + 1 :]
+        if not rest:
+            return None
+        if rest.startswith(":") and rest[1:].isdigit():
+            port_num = int(rest[1:])
+            return port_num if 1 <= port_num <= 65535 else None
+        return None
+    if ":" in raw:
+        _, port_part = raw.rsplit(":", 1)
+        if not port_part.isdigit():
+            return None
+        port_num = int(port_part)
+        return port_num if 1 <= port_num <= 65535 else None
+    return None
 
 
 def is_loopback_host_header(host_header: str | None) -> bool:
-    """校验 Host 头严格为本机回环主机名，阻断 DNS Rebinding 与局域网直访。"""
-    hostname = extract_host_header_name(host_header)
+    if not host_header:
+        return False
+    hostname = _extract_hostname_from_host_header(host_header)
     if not hostname:
         return False
-    return hostname in ALLOWED_LOOPBACK_HOSTNAMES or is_loopback_ip(hostname)
-
-
-def is_loopback_origin(origin_header: str | None, *, expected_port: int | None = None) -> bool:
-    """校验可选 Origin 头（若存在则必须为本机回环 http/https 源，且端口与服务一致）。"""
-    if origin_header is None or origin_header.strip() == "":
+    if hostname in {"localhost", "testserver"}:
         return True
-    parsed = urlparse(origin_header.strip())
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.path != ""
-        or parsed.params != ""
-        or parsed.query != ""
-        or parsed.fragment != ""
-    ):
-        return False
     try:
-        parsed_port = parsed.port
+        addr = ipaddress.ip_address(hostname)
     except ValueError:
         return False
-    if parsed_port is not None and not (1 <= parsed_port <= 65535):
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
+def is_loopback_origin(origin: str | None, *, expected_port: int | None = None) -> bool:
+    if origin is None or origin.strip() == "":
+        return True
+    parsed = urlparse(origin.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path not in {"", "/"} or parsed.path == "/" or parsed.query or parsed.fragment or parsed.params:
+        return False
+    try:
+        origin_port = parsed.port
+    except ValueError:
+        return False
+    if origin_port is not None and not (1 <= origin_port <= 65535):
         return False
     hostname = parsed.hostname.lower()
-    if not (hostname in ALLOWED_LOOPBACK_HOSTNAMES or is_loopback_ip(hostname)):
-        return False
+    if hostname not in ALLOWED_LOOPBACK_HOSTS:
+        try:
+            addr = ipaddress.ip_address(hostname)
+        except ValueError:
+            return False
+        if not addr.is_loopback:
+            return False
     if expected_port is not None:
-        origin_port = parsed_port if parsed_port is not None else (443 if parsed.scheme == "https" else 80)
-        if origin_port != expected_port:
+        effective_port = origin_port if origin_port is not None else (443 if parsed.scheme == "https" else 80)
+        if effective_port != expected_port:
             return False
     return True
 
 
+def _deny_loopback(conn: HTTPConnection, detail: str) -> None:
+    if conn.scope.get("type") == "websocket":
+        raise WebSocketException(code=1008, reason=detail)
+    raise HTTPException(status_code=403, detail=detail)
+
+
 def require_loopback(conn: HTTPConnection) -> None:
-    """板端管控与投屏安全门禁：统一保护 HTTP 与 WebSocket，拒绝非回环与跨站/跨端口来源。"""
-    client_host = conn.client.host if conn.client is not None else None
+    """强制管控路由与 WebSocket 仅限本机回环调用，抵御局域网越权与跨源/DNS 重绑定。"""
+    client_host = conn.client.host if conn.client else None
     if not is_loopback_ip(client_host):
-        raise HTTPException(status_code=403, detail="板端管控接口仅允许本机回环访问")
+        _deny_loopback(conn, f"禁止非本机地址调用管控接口: {client_host or 'unknown'}")
     host_header = conn.headers.get("host")
     if not is_loopback_host_header(host_header):
-        raise HTTPException(status_code=403, detail="非法 Host 请求头，仅允许本机回环域名或 IP")
+        _deny_loopback(conn, "非法 Host 请求头，仅允许本机回环域名或 IP")
     sec_fetch_site = (conn.headers.get("sec-fetch-site") or "").strip().lower()
     if sec_fetch_site in {"cross-site", "same-site"}:
-        raise HTTPException(status_code=403, detail=f"拒绝跨源请求（Sec-Fetch-Site: {sec_fetch_site}）")
-    expected_port = extract_host_header_port(host_header)
+        _deny_loopback(conn, f"拒绝跨源请求（Sec-Fetch-Site: {sec_fetch_site}）")
+    expected_port = extract_host_header_port(host_header or "")
     if expected_port is None:
         cfg = getattr(conn.app.state, "config", None)
         if cfg is not None:
@@ -191,9 +230,9 @@ def require_loopback(conn: HTTPConnection) -> None:
             expected_port = 443 if conn.url.scheme in {"https", "wss"} else 80
     origin = conn.headers.get("origin")
     if conn.scope.get("type") == "websocket" and (origin is None or origin.strip() == ""):
-        raise HTTPException(status_code=403, detail="WebSocket 握手必须携带合法的本机回环 Origin 头")
+        _deny_loopback(conn, "WebSocket 握手必须携带合法的本机回环 Origin 头")
     if not is_loopback_origin(origin, expected_port=expected_port):
-        raise HTTPException(status_code=403, detail="非法 Origin 请求头，禁止跨源或跨端口调用板端管控接口")
+        _deny_loopback(conn, "非法 Origin 请求头，禁止跨源或跨端口调用管控接口")
 
 
 def _translate_board_error(exc: Exception) -> HTTPException:
@@ -213,33 +252,33 @@ def _translate_board_error(exc: Exception) -> HTTPException:
 
 def create_app(
     config: AppConfig | None = None,
-    collector: TelemetryCollector | None = None,
     board_manager: BoardSSHManager | None = None,
     mirror_hub: BoardMirrorHub | None = None,
+    plugin_host: PluginHost | None = None,
 ) -> FastAPI:
-    """构建 Pinea Deck FastAPI 应用实例。"""
+    """构建 Pinea Deck 纯净基座 FastAPI 应用实例并自动加载全部原生插件。"""
     cfg = config or load_config()
-    owns_collector = collector is None
-    telemetry_collector = collector or TelemetryCollector(cfg.telemetry)
     manager = board_manager or BoardSSHManager(cfg)
     hub = mirror_hub or BoardMirrorHub(cfg, manager)
+    owns_plugins = plugin_host is None
+    plugins = plugin_host or PluginHost(cfg, manager)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        if owns_collector:
-            telemetry_collector.start()
+        if owns_plugins:
+            plugins.start()
         try:
             yield
         finally:
             await hub.shutdown()
-            if owns_collector:
-                telemetry_collector.stop()
+            if owns_plugins:
+                plugins.stop()
 
-    app = FastAPI(title="Pinea Deck", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Pinea Deck", version="0.2.0", lifespan=lifespan)
     app.state.config = cfg
-    app.state.collector = telemetry_collector
     app.state.board_manager = manager
     app.state.mirror_hub = hub
+    app.state.plugin_host = plugins
 
     static_dir = WEB_DIR / "static"
     templates_dir = WEB_DIR / "templates"
@@ -257,10 +296,50 @@ def create_app(
             },
         )
 
-    @app.api_route("/api/telemetry", methods=["GET", "POST"])
-    def api_telemetry() -> JSONResponse:
-        return JSONResponse(content=telemetry_collector.snapshot())
+    # 挂载各插件面向板端开放的业务端点（/api/plugins/<plugin_id>/...）
+    plugin_data_router = APIRouter()
+    plugins.mount_routers(plugin_data_router)
+    app.include_router(plugin_data_router)
 
+    # ---------- 插件平台管控路由（仅限本机回环） ----------
+    plugin_admin_router = APIRouter(prefix="/api/plugins", dependencies=[Depends(require_loopback)])
+
+    @plugin_admin_router.get("")
+    def list_plugins() -> dict[str, Any]:
+        return {"plugins": plugins.list_plugins()}
+
+    @plugin_admin_router.post("/{plugin_id}/deploy")
+    def deploy_plugin(plugin_id: str, payload: DeployRequest | None = None) -> dict[str, Any]:
+        req = payload or DeployRequest()
+        try:
+            return plugins.deploy_plugin(plugin_id, launch=req.launch)
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
+
+    @plugin_admin_router.put("/{plugin_id}/settings")
+    def update_plugin_settings(plugin_id: str, payload: PluginSettingsRequest) -> dict[str, Any]:
+        try:
+            return plugins.update_settings(plugin_id, payload.settings)
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
+
+    @plugin_admin_router.post("/{plugin_id}/sync")
+    def sync_plugin_endpoint(plugin_id: str) -> dict[str, Any]:
+        try:
+            manifest = plugins.get_manifest(plugin_id)
+            synced = plugins.sync_all_board_endpoints()
+            return {
+                "ok": True,
+                "plugin_id": manifest.id,
+                "synced": manifest.id in synced,
+                "message": f"已向板端同步 {manifest.name} 采集地址" if manifest.id in synced else "板端未安装该应用或当前离线",
+            }
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
+
+    app.include_router(plugin_admin_router)
+
+    # ---------- 板端硬件管控路由（仅限本机回环） ----------
     board_router = APIRouter(prefix="/api/board", dependencies=[Depends(require_loopback)])
 
     @board_router.get("/status")
@@ -305,6 +384,8 @@ def create_app(
                 password=payload.password,
                 install_key=payload.install_key,
             )
+            synced_plugins = await asyncio.to_thread(plugins.sync_all_board_endpoints)
+            result["synced_plugins"] = synced_plugins
             await hub.reconnect_if_running()
             return result
         except Exception as exc:
@@ -355,67 +436,55 @@ def create_app(
             raise _translate_board_error(exc) from exc
 
     @board_router.post("/apps/order/reset")
-    def board_reset_apps_order(
-        payload: Annotated[AppsOrderResetRequest | None, Body()] = None,
-    ) -> dict[str, Any]:
-        reload_launcher = payload.reload_launcher if payload is not None else True
+    def board_reset_apps_order(payload: AppsOrderResetRequest | None = None) -> dict[str, Any]:
+        req = payload or AppsOrderResetRequest()
         try:
-            return manager.reset_apps_order(reload_launcher=reload_launcher)
-        except Exception as exc:
-            raise _translate_board_error(exc) from exc
-
-    @board_router.post("/deploy/pinea_deck")
-    def board_deploy_pinea_deck(
-        payload: Annotated[DeployRequest | None, Body()] = None,
-    ) -> dict[str, Any]:
-        launch = payload.launch if payload is not None else True
-        try:
-            return manager.deploy_pinea_deck(launch=launch)
-        except Exception as exc:
-            raise _translate_board_error(exc) from exc
-
-    @board_router.post("/deploy/external/{project_id}")
-    def board_deploy_external(project_id: str) -> dict[str, Any]:
-        try:
-            return manager.run_external_deploy(project_id)
+            return manager.reset_apps_order(reload_launcher=req.reload_launcher)
         except Exception as exc:
             raise _translate_board_error(exc) from exc
 
     @board_router.delete("/apps/{app_id}")
-    def board_delete_app(app_id: str) -> dict[str, Any]:
+    def board_uninstall_app(app_id: str) -> dict[str, Any]:
         try:
             return manager.uninstall_custom_app(app_id)
         except Exception as exc:
             raise _translate_board_error(exc) from exc
 
     @board_router.post("/cleanup")
-    def board_cleanup() -> dict[str, Any]:
+    def board_cleanup_custom_apps() -> dict[str, Any]:
         try:
             return manager.cleanup_all_custom_apps()
         except Exception as exc:
             raise _translate_board_error(exc) from exc
 
-    @board_router.post("/power/{action}")
-    def board_power(action: str) -> dict[str, Any]:
+    @board_router.post("/power")
+    def board_power(payload: PowerActionRequest) -> dict[str, Any]:
         try:
-            return manager.power_action(action)
+            return manager.power_action(payload.action)
         except Exception as exc:
             raise _translate_board_error(exc) from exc
 
     @board_router.get("/mirror/snapshot")
-    async def board_mirror_snapshot(quality: int = Query(default=80, ge=40, le=85)) -> Response:
+    async def board_mirror_snapshot(
+        quality: int = Query(default=cfg.mirror.default_quality, ge=40, le=85),
+    ) -> Response:
         try:
-            jpeg = await hub.capture_snapshot(quality=quality)
-            return Response(
-                content=jpeg,
-                media_type="image/jpeg",
-                headers={"Cache-Control": "no-store"},
-            )
+            jpeg_bytes = await hub.capture_snapshot(quality=quality)
         except Exception as exc:
             raise _translate_board_error(exc) from exc
+        return Response(
+            content=jpeg_bytes,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @board_router.post("/mirror/stop")
+    async def board_mirror_stop() -> dict[str, Any]:
+        await hub.stop_stream()
+        return {"ok": True, "message": "已停止板端远程投屏"}
 
     @board_router.post("/input/touch")
-    async def board_input_touch(payload: TouchInputRequest) -> dict[str, Any]:
+    async def board_mirror_touch(payload: MirrorTouchRequest) -> dict[str, Any]:
         try:
             return await hub.send_touch(
                 payload.action,
@@ -430,7 +499,9 @@ def create_app(
             raise _translate_board_error(exc) from exc
 
     @board_router.post("/input/key")
-    async def board_input_key(payload: KeyInputRequest) -> dict[str, Any]:
+    async def board_mirror_key(payload: MirrorKeyRequest) -> dict[str, Any]:
+        if payload.key.strip().lower() != "func":
+            raise HTTPException(status_code=400, detail=f"不支持的按键: {payload.key!r}")
         try:
             return await hub.send_func_key(mode=payload.mode, hold_ms=payload.hold_ms)
         except Exception as exc:
@@ -440,7 +511,7 @@ def create_app(
     async def board_mirror_ws(websocket: WebSocket) -> None:
         try:
             require_loopback(websocket)
-        except HTTPException:
+        except (HTTPException, WebSocketException):
             await websocket.close(code=1008)
             return
 

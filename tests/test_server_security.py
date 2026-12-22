@@ -5,11 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
-from pinea_deck.board_ssh import BoardCommandError, BoardConnectionError
 from pinea_deck.cli import _cmd_serve, build_parser
 from pinea_deck.config import AppConfig
+from pinea_deck.core.board_ssh import BoardCommandError, BoardConnectionError
 from pinea_deck.server import (
     create_app,
     extract_host_header_port,
@@ -19,33 +21,60 @@ from pinea_deck.server import (
 )
 
 
-class StubCollector:
-    def snapshot(self) -> dict[str, Any]:
-        return {
-            "host": "Test-Host",
-            "platform": "darwin",
-            "timestamp": 1700000000.0,
-            "cpu": {"percent": 25.0, "cores": [20.0, 30.0], "core_count": 2, "load": [1.0, 0.8, 0.5]},
-            "mem": {
-                "used": 8000,
-                "total": 16000,
-                "percent": 50.0,
-                "swap_used": 0,
-                "swap_total": 0,
-                "swap_percent": 0.0,
-            },
-            "net": {"primary": "en0", "interfaces": {"en0": {"speed_rx": 1200, "speed_tx": 800, "ip": "192.168.1.10"}}},
-            "disk": {"mount": "/", "used": 200, "free": 100, "total": 300, "percent": 66.7},
-            "battery": {"present": True, "percent": 80, "plugged": True},
-            "temp": {"cpu": []},
-            "gpu": [],
-        }
+class StubPluginHost:
+    def mount_routers(self, app_router: APIRouter) -> None:
+        @app_router.api_route("/api/plugins/sys_monitor/telemetry", methods=["GET", "POST"])
+        def _telemetry() -> JSONResponse:
+            return JSONResponse(
+                content={
+                    "host": "Test-Host",
+                    "platform": "darwin",
+                    "timestamp": 1700000000.0,
+                    "cpu": {"percent": 25.0, "cores": [20.0, 30.0], "core_count": 2, "load": [1.0, 0.8, 0.5]},
+                    "mem": {"used": 8000, "total": 16000, "percent": 50.0, "swap_used": 0, "swap_total": 0, "swap_percent": 0.0},
+                    "net": {"primary": "en0", "interfaces": {"en0": {"speed_rx": 1200, "speed_tx": 800, "ip": "192.168.1.10"}}},
+                    "disk": {"mount": "/", "used": 200, "free": 100, "total": 300, "percent": 66.7},
+                    "battery": {"present": True, "percent": 80, "plugged": True},
+                    "temp": {"cpu": []},
+                    "gpu": [],
+                }
+            )
 
     def start(self) -> None:
         return None
 
     def stop(self) -> None:
         return None
+
+    def list_plugins(self) -> list[dict[str, Any]]:
+        return [{"id": "sys_monitor", "name": "系统监控副屏", "version": "0.2.0", "kind": "native_app"}]
+
+    def deploy_plugin(self, plugin_id: str, *, launch: bool = True) -> dict[str, Any]:
+        if plugin_id == "offline_case":
+            raise BoardConnectionError("板端离线")
+        return {
+            "ok": True,
+            "plugin_id": plugin_id,
+            "app_id": plugin_id,
+            "endpoint_url": f"http://10.79.64.2:8895/api/plugins/{plugin_id}/telemetry",
+            "launched": launch,
+            "message": "deployed",
+        }
+
+    def update_settings(self, plugin_id: str, values: dict[str, Any]) -> dict[str, Any]:
+        if "bad" in values:
+            raise ValueError("未知插件配置项: bad")
+        return {"ok": True, "plugin_id": plugin_id, "settings": values, "message": "saved"}
+
+    def get_manifest(self, plugin_id: str) -> Any:
+        class _M:
+            id = plugin_id
+            name = plugin_id
+
+        return _M()
+
+    def sync_all_board_endpoints(self) -> list[str]:
+        return ["sys_monitor"]
 
 
 class StubBoardManager:
@@ -214,8 +243,8 @@ class StubBoardManager:
 def _build_client(client_host: str, base_url: str = "http://127.0.0.1:8895") -> TestClient:
     app = create_app(
         config=AppConfig(),
-        collector=StubCollector(),  # type: ignore[arg-type]
         board_manager=StubBoardManager(),  # type: ignore[arg-type]
+        plugin_host=StubPluginHost(),  # type: ignore[arg-type]
     )
     return TestClient(app, base_url=base_url, client=(client_host, 50000))
 
@@ -262,10 +291,10 @@ def test_loopback_validators() -> None:
     assert not is_loopback_origin("null")
 
 
-def test_telemetry_open_to_usb_and_lan_clients() -> None:
+def test_plugin_data_endpoint_open_to_usb_and_lan_clients() -> None:
     client = _build_client("10.79.64.1", base_url="http://10.79.64.2:8895")
     for method in ("GET", "POST"):
-        resp = client.request(method, "/api/telemetry")
+        resp = client.request(method, "/api/plugins/sys_monitor/telemetry")
         assert resp.status_code == 200
         body = resp.json()
         assert body["host"] == "Test-Host"
@@ -275,21 +304,23 @@ def test_telemetry_open_to_usb_and_lan_clients() -> None:
 @pytest.mark.parametrize(
     ("method", "path"),
     [
+        ("GET", "/api/plugins"),
+        ("POST", "/api/plugins/sys_monitor/deploy"),
+        ("PUT", "/api/plugins/sys_monitor/settings"),
+        ("POST", "/api/plugins/sys_monitor/sync"),
         ("GET", "/api/board/status"),
         ("GET", "/api/board/connection"),
         ("POST", "/api/board/connection/test"),
         ("PUT", "/api/board/connection"),
         ("GET", "/api/board/apps"),
-        ("GET", "/api/board/apps/pinea_deck/icon"),
-        ("POST", "/api/board/apps/pinea_deck/launch"),
+        ("GET", "/api/board/apps/sys_monitor/icon"),
+        ("POST", "/api/board/apps/sys_monitor/launch"),
         ("POST", "/api/board/apps/stop"),
         ("POST", "/api/board/apps/order"),
         ("POST", "/api/board/apps/order/reset"),
-        ("POST", "/api/board/deploy/pinea_deck"),
-        ("POST", "/api/board/deploy/external/demo"),
-        ("DELETE", "/api/board/apps/pinea_deck"),
+        ("DELETE", "/api/board/apps/sys_monitor"),
         ("POST", "/api/board/cleanup"),
-        ("POST", "/api/board/power/reboot"),
+        ("POST", "/api/board/power"),
     ],
 )
 def test_board_routes_reject_non_loopback_ip_host_and_origin(method: str, path: str) -> None:
@@ -329,8 +360,8 @@ def test_board_routes_origin_port_fallback_sec_fetch_and_corrupt_appinfo() -> No
 
     app = create_app(
         config=AppConfig(),
-        collector=StubCollector(),  # type: ignore[arg-type]
         board_manager=_BrokenAppsManager(),  # type: ignore[arg-type]
+        plugin_host=StubPluginHost(),  # type: ignore[arg-type]
     )
     client = TestClient(app, base_url="http://127.0.0.1:8895", client=("127.0.0.1", 50000))
     resp = client.get("/api/board/apps")
@@ -402,14 +433,20 @@ def test_board_routes_allow_loopback_and_map_domain_errors() -> None:
     reset_resp = client.post("/api/board/apps/order/reset", headers=headers)
     assert reset_resp.status_code == 200
     assert reset_resp.json()["ok"] is True
-    deploy_resp = client.post("/api/board/deploy/pinea_deck", json={"launch": False}, headers=headers)
+    plugins_resp = client.get("/api/plugins", headers=headers)
+    assert plugins_resp.status_code == 200
+    assert plugins_resp.json()["plugins"][0]["id"] == "sys_monitor"
+    deploy_resp = client.post("/api/plugins/sys_monitor/deploy", json={"launch": False}, headers=headers)
     assert deploy_resp.status_code == 200
     assert deploy_resp.json()["launched"] is False
+    settings_resp = client.put("/api/plugins/sys_monitor/settings", json={"settings": {"interval_s": 2.0}}, headers=headers)
+    assert settings_resp.status_code == 200
+    assert client.put("/api/plugins/sys_monitor/settings", json={"settings": {"bad": 1}}, headers=headers).status_code == 400
     assert client.post("/api/board/cleanup", headers=headers).status_code == 200
-    assert client.post("/api/board/power/poweroff", headers=headers).status_code == 200
+    assert client.post("/api/board/power", json={"action": "poweroff"}, headers=headers).status_code == 200
 
     # 领域异常映射
     assert client.delete("/api/board/apps/launcher", headers=headers).status_code == 403
     assert client.post("/api/board/apps/bad!/launch", headers=headers).status_code == 400
-    assert client.post("/api/board/power/unknown", headers=headers).status_code == 400
-    assert client.post("/api/board/deploy/external/offline_case", headers=headers).status_code == 503
+    assert client.post("/api/board/power", json={"action": "unknown"}, headers=headers).status_code == 400
+    assert client.post("/api/plugins/offline_case/deploy", json={"launch": True}, headers=headers).status_code == 503

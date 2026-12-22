@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from pinea_deck.board_mirror import BoardMirrorHub, build_mirror_ssh_args, build_oneshot_input_ssh_args
+from pinea_deck.core.board_mirror import BoardMirrorHub, build_mirror_ssh_args, build_oneshot_input_ssh_args
 from pinea_deck.board_mirror_agent import (
     BOARD_MIRROR_AGENT_SCRIPT,
     FLAG_OSD_ACTIVE,
@@ -115,23 +115,12 @@ class FakeAsyncProcess:
         return out, err
 
 
-class DummyCollector:
-    def start(self) -> None:
-        return None
-
-    def stop(self) -> None:
-        return None
-
-    def snapshot(self) -> dict[str, Any]:
-        return {"host": "test-host", "cpu": {"percent": 10.0, "cores": [10.0], "core_count": 1, "load": [0.1, 0.1, 0.1]}}
-
-
 class DummyBoardManager:
     def get_status(self) -> dict[str, Any]:
         return {"online": True, "active_host": "10.79.64.1", "link_type": "usb", "error": "", "health": {}}
 
     def list_apps(self) -> dict[str, Any]:
-        return {"online": True, "groups": {"custom": [], "modelbest": [], "sipeed": []}, "external_projects": []}
+        return {"online": True, "groups": {"custom": [], "modelbest": [], "sipeed": []}}
 
 
 def _make_config(tmp_path: Path, *, idle_stop_delay_s: float = 0.15, touch_watchdog_s: float = 2.0) -> AppConfig:
@@ -295,7 +284,7 @@ def test_mirror_ws_and_http_security_boundaries(tmp_path: Path) -> None:
 
     cfg = _make_config(tmp_path, idle_stop_delay_s=0.1)
     hub = BoardMirrorHub(cfg, subprocess_factory=factory)
-    app = create_app(config=cfg, collector=DummyCollector(), board_manager=DummyBoardManager(), mirror_hub=hub)  # type: ignore[arg-type]
+    app = create_app(config=cfg, board_manager=DummyBoardManager(), mirror_hub=hub)  # type: ignore[arg-type]
 
     with TestClient(app, base_url="http://127.0.0.1:8895", client=("127.0.0.1", 50000)) as client:
         # 1. WS CSWSH 防护：缺 Origin、跨站 Origin、跨端口 Origin、非法 Host 均须在 accept 前拒绝

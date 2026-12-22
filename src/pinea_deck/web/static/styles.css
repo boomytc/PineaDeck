@@ -1,4 +1,4 @@
-/* Pinea Deck · LightUI 炭黑 / 白昼极简克制设计系统（零外部依赖） */
+/* Pinea Deck · 炭黑 / 白昼极简克制设计系统（零外部依赖） */
 
 :root {
   color-scheme: light;
@@ -1969,7 +1969,7 @@ dialog.modal-dialog::backdrop {
   gap: 6px;
 }
 
-/* 设备连接表单（LightUI 扁平表单分组，绝不给输入框套卡片） */
+/* 设备连接表单（扁平表单分组，绝不给输入框套卡片） */
 dialog.connection-dialog {
   max-width: min(450px, calc(100vw - 32px));
 }
@@ -2359,6 +2359,73 @@ dialog.connection-dialog {
     transform: none;
     pointer-events: auto;
   }
+}
+
+.popover-plugins {
+  min-width: 264px;
+  padding: 6px;
+}
+
+.plugins-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.plugin-menu-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.plugin-menu-row .menu-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.plugin-menu-gear {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+
+.plugin-menu-gear:hover {
+  background: var(--surface-hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.plugin-menu-empty {
+  padding: 10px 12px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.plugin-settings-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: 56vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.plugin-setting-desc {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
 }
 
 @media (prefers-reduced-motion: reduce) {

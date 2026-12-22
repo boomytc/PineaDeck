@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from pinea_deck.board_ssh import (
+from pinea_deck.core.board_ssh import (
     BoardCommandError,
     BoardConnectionError,
     BoardSSHManager,
@@ -22,7 +22,6 @@ from pinea_deck.board_ssh import (
     build_ssh_base_args,
     build_status_probe_script,
     build_stop_foreground_script,
-    create_board_archive,
     extract_desktop_order,
     merge_desktop_order,
     parse_app_info,
@@ -43,7 +42,7 @@ from pinea_deck.board_ssh import (
     validate_board_user,
     validate_icon_relpath,
 )
-from pinea_deck.config import AppConfig, BoardConfig, ExternalProjectConfig
+from pinea_deck.config import AppConfig, BoardConfig
 
 
 SAMPLE_APP_INFO = """
@@ -180,7 +179,7 @@ def test_usb_first_wifi_fallback_and_ssh_cmd_args(monkeypatch: pytest.MonkeyPatc
             return subprocess.CompletedProcess(argv, 255, b"", b"No route to host")
         return subprocess.CompletedProcess(argv, 0, b"ok", b"")
 
-    monkeypatch.setattr("pinea_deck.board_ssh.subprocess.run", fake_run)
+    monkeypatch.setattr("pinea_deck.core.board_ssh.subprocess.run", fake_run)
     active_host, proc = manager.run_ssh("echo ok")
     assert attempted == ["root@10.79.64.1", "root@192.168.1.50"]
     assert active_host == "192.168.1.50"
@@ -249,88 +248,51 @@ def test_cleanup_all_custom_apps_never_touches_preinstalled(
     assert "camera" not in rm_cmds[0]
 
 
-def test_deploy_archive_and_staging_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    board_dir = tmp_path / "board"
-    board_dir.mkdir()
-    (board_dir / "app.yaml").write_text("id: pinea_deck\n", encoding="utf-8")
-    (board_dir / "main.py").write_text("print('hi')\n", encoding="utf-8")
-    (board_dir / "__pycache__").mkdir()
-    (board_dir / "__pycache__" / "main.cpython-312.pyc").write_bytes(b"pyc")
-    (board_dir / "data").mkdir()
-    (board_dir / "data" / "config.json").write_text("{}", encoding="utf-8")
-
-    archive = create_board_archive(board_dir)
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
-        names = set(tar.getnames())
-    assert names == {"app.yaml", "main.py"}
-
-    script = build_deploy_remote_script("/maixapp/apps", "http://10.79.64.2:8895/api/telemetry")
-    assert "tar -oxzf - -C \"$STAGE\"" in script
+def test_deploy_board_archive_and_sync_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = build_deploy_remote_script(
+        "/maixapp/apps",
+        "sys_monitor",
+        "http://10.79.64.2:8895/api/plugins/sys_monitor/telemetry",
+        fallback_urls=("http://192.168.1.8:8895/api/plugins/sys_monitor/telemetry",),
+    )
+    assert 'tar -oxzf - -C "$STAGE"' in script
     assert 'mv "$STAGE" "$TARGET"' in script
     assert "gen_app_info.py" in script
     assert "os.sync()" in script
-    assert "http://10.79.64.2:8895/api/telemetry" in script
+    assert "http://10.79.64.2:8895/api/plugins/sys_monitor/telemetry" in script
+    assert "endpoint_url" in script
 
     cfg = AppConfig(board=BoardConfig(hosts=["10.79.64.1"]), product_root=tmp_path)
     manager = BoardSSHManager(cfg, product_root=tmp_path)
-    monkeypatch.setattr(
-        manager,
-        "_server_endpoints",
-        lambda: {"usb": "http://10.79.64.2:8895/api/telemetry", "lan": "http://192.168.1.8:8895/api/telemetry"},
-    )
     calls: list[tuple[str, bool]] = []
 
     def fake_run_ssh(remote_cmd: str, **kwargs: object) -> tuple[str, subprocess.CompletedProcess[bytes]]:
         calls.append((remote_cmd, kwargs.get("stdin_bytes") is not None))
+        if "SYNCED" in remote_cmd:
+            return "10.79.64.1", subprocess.CompletedProcess([], 0, b"SYNCED\n", b"")
         return "10.79.64.1", subprocess.CompletedProcess([], 0, b"", b"")
 
     monkeypatch.setattr(manager, "run_ssh", fake_run_ssh)
-    res = manager.deploy_pinea_deck(launch=True)
+    res = manager.deploy_board_archive(
+        "sys_monitor",
+        b"fake-tar-gz",
+        endpoint_url="http://10.79.64.2:8895/api/plugins/sys_monitor/telemetry",
+        launch=True,
+    )
     assert res["ok"] is True
-    assert res["telemetry_url"] == "http://10.79.64.2:8895/api/telemetry"
+    assert res["app_id"] == "sys_monitor"
+    assert res["endpoint_url"] == "http://10.79.64.2:8895/api/plugins/sys_monitor/telemetry"
     assert res["launched"] is True
     assert any(has_stdin and "tar -oxzf -" in cmd for cmd, has_stdin in calls)
     assert any("switch_app" in cmd for cmd, _ in calls)
 
+    assert manager.sync_app_endpoints("sys_monitor", "http://192.168.1.8:8895/api/plugins/sys_monitor/telemetry") is True
 
-def test_external_deploy_and_power_action(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    proj_dir = tmp_path / "ext_proj"
-    proj_dir.mkdir()
-    cfg = AppConfig(
-        board=BoardConfig(hosts=["10.79.64.1"]),
-        product_root=tmp_path,
-        external_projects=[
-            ExternalProjectConfig(
-                id="demo_ext",
-                name="Demo External",
-                description="Test deploy",
-                cwd=str(proj_dir),
-                command=["python3", "-c", "print('deployed-ok')"],
-            ),
-            ExternalProjectConfig(
-                id="missing_cwd",
-                name="Missing Dir",
-                cwd=str(tmp_path / "not_exists"),
-                command=["echo", "hi"],
-            ),
-        ],
-    )
-    manager = BoardSSHManager(cfg)
 
-    with pytest.raises(KeyError):
-        manager.run_external_deploy("unregistered")
-    with pytest.raises(FileNotFoundError):
-        manager.run_external_deploy("missing_cwd")
+def test_power_action_and_offline_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = AppConfig(board=BoardConfig(hosts=["10.79.64.1"]), product_root=tmp_path)
+    manager = BoardSSHManager(cfg, product_root=tmp_path)
 
-    monkeypatch.setattr(
-        "pinea_deck.board_ssh.subprocess.run",
-        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, "deployed-ok\n", ""),
-    )
-    ext_res = manager.run_external_deploy("demo_ext")
-    assert ext_res["ok"] is True
-    assert "deployed-ok" in ext_res["stdout"]
-
-    # 电源指令校验与 sync
     with pytest.raises(ValueError):
         manager.power_action("halt_now")
 
@@ -346,20 +308,11 @@ def test_external_deploy_and_power_action(tmp_path: Path, monkeypatch: pytest.Mo
     assert "os.sync()" in captured[0] and "reboot" in captured[0]
     assert "</dev/null >/dev/null 2>&1 &" in captured[0]
 
-    # 连接不可达时返回离线而非抛异常
     monkeypatch.setattr(manager, "run_ssh", lambda *_a, **_kw: (_ for _ in ()).throw(BoardConnectionError("offline")))
     status = manager.get_status()
     assert status["online"] is False
     assert status["link_type"] == "offline"
     assert "offline" in status["error"]
-
-    # 命令执行失败验证异常类型
-    monkeypatch.setattr(
-        "pinea_deck.board_ssh.subprocess.run",
-        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 2, "", "boom"),
-    )
-    with pytest.raises(BoardCommandError):
-        manager.run_external_deploy("demo_ext")
 
 
 def _extract_python_c_snippets(shell_script: str) -> list[str]:
@@ -374,7 +327,11 @@ def _extract_python_c_snippets(shell_script: str) -> list[str]:
 def test_remote_inline_python_scripts_compile_and_use_ps_eo(monkeypatch: pytest.MonkeyPatch) -> None:
     stop_script = build_stop_foreground_script("/maixapp/apps", target_app_id=None)
     launch_script = build_stop_foreground_script("/maixapp/apps", target_app_id="pinea_deck")
-    deploy_script = build_deploy_remote_script("/maixapp/apps", "http://10.79.64.2:8895/api/telemetry")
+    deploy_script = build_deploy_remote_script(
+        "/maixapp/apps",
+        "sys_monitor",
+        "http://10.79.64.2:8895/api/plugins/sys_monitor/telemetry",
+    )
     status_script = build_status_probe_script()
 
     for label, script in (

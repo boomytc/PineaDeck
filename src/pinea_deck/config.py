@@ -1,34 +1,15 @@
-"""配置加载与环境变量覆盖模块。"""
+"""Pinea Deck 基座配置加载、环境变量覆盖与本地原子持久化。"""
 
 from __future__ import annotations
 
-import os
-import shlex
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
+import shlex
 from typing import Any
 
 import yaml
 
-DEFAULT_IGNORED_NIC_PREFIXES = (
-    "lo",
-    "utun",
-    "awdl",
-    "llw",
-    "bridge",
-    "anpi",
-    "gif",
-    "stf",
-    "ap",
-    "nan",
-    "veth",
-    "docker",
-    "br-",
-    "vmnet",
-    "vmware",
-)
-DEFAULT_IGNORED_IP_PREFIXES = ("127.", "169.254.", "10.79.64.", "10.79.63.")
-DEFAULT_PREFERRED_NIC_PREFIXES = ("en", "eth", "wlan", "wl")
 DEFAULT_PREINSTALLED_AUTHORS = ("Sipeed", "Sipeed Ltd", "ModelBest", "neucrack")
 DEFAULT_PROTECTED_APP_IDS = (
     "launcher",
@@ -66,15 +47,6 @@ class ServerConfig:
 
 
 @dataclass
-class TelemetryConfig:
-    interval_s: float = 1.0
-    host_label: str = ""
-    ignored_nic_prefixes: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORED_NIC_PREFIXES))
-    ignored_ip_prefixes: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORED_IP_PREFIXES))
-    preferred_nic_prefixes: list[str] = field(default_factory=lambda: list(DEFAULT_PREFERRED_NIC_PREFIXES))
-
-
-@dataclass
 class BoardConfig:
     hosts: list[str] = field(default_factory=lambda: ["10.79.64.1"])
     port: int = 22
@@ -89,25 +61,6 @@ class BoardConfig:
 
 
 @dataclass
-class ExternalProjectConfig:
-    id: str
-    name: str
-    description: str = ""
-    cwd: str = ""
-    command: list[str] = field(default_factory=list)
-    timeout_s: int = 120
-
-    def resolved_cwd(self) -> Path | None:
-        if not self.cwd.strip():
-            return None
-        return Path(self.cwd).expanduser()
-
-    def is_available(self) -> bool:
-        cwd_path = self.resolved_cwd()
-        return bool(cwd_path is not None and cwd_path.is_dir() and self.command)
-
-
-@dataclass
 class MirrorConfig:
     default_fps: int = 10
     default_quality: int = 75
@@ -118,12 +71,38 @@ class MirrorConfig:
 
 
 @dataclass
+class ExternalPluginConfig:
+    """外部插件配置：支持指向含 plugin.yaml 的目录（path）或独立仓库部署命令（cwd + command）。"""
+
+    id: str = ""
+    name: str = ""
+    description: str = ""
+    path: str = ""
+    cwd: str = ""
+    command: list[str] = field(default_factory=list)
+    timeout_s: int = 120
+
+    def resolved_path(self) -> Path | None:
+        if not self.path.strip():
+            return None
+        return Path(self.path).expanduser().resolve()
+
+    def resolved_cwd(self) -> Path | None:
+        if not self.cwd.strip():
+            return None
+        return Path(self.cwd).expanduser().resolve()
+
+    def is_command_available(self) -> bool:
+        cwd_path = self.resolved_cwd()
+        return bool(cwd_path is not None and cwd_path.is_dir() and self.command)
+
+
+@dataclass
 class AppConfig:
     server: ServerConfig = field(default_factory=ServerConfig)
-    telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     board: BoardConfig = field(default_factory=BoardConfig)
     mirror: MirrorConfig = field(default_factory=MirrorConfig)
-    external_projects: list[ExternalProjectConfig] = field(default_factory=list)
+    external_plugins: list[ExternalPluginConfig] = field(default_factory=list)
     product_root: Path = field(default_factory=lambda: get_product_root())
 
 
@@ -147,7 +126,6 @@ def _load_yaml_dict(path: Path) -> dict[str, Any]:
 
 
 def _merge_config_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """按层级浅合并字典，非字典字段（列表与标量）直接由覆盖值替换。"""
     merged = dict(base)
     for key, value in override.items():
         existing = merged.get(key)
@@ -162,22 +140,27 @@ def _as_str_list(value: Any, fallback: list[str]) -> list[str]:
     if value is None:
         return list(fallback)
     if isinstance(value, str):
-        items = [part.strip() for part in value.split(",") if part.strip()]
-        return items
+        return [part.strip() for part in value.split(",") if part.strip()]
     if isinstance(value, list):
         return [str(item).strip() for item in value if str(item).strip()]
     return list(fallback)
 
 
-def _parse_external_projects(raw_items: Any) -> list[ExternalProjectConfig]:
+def _parse_external_plugins(raw_items: Any) -> list[ExternalPluginConfig]:
     if not isinstance(raw_items, list):
         return []
-    projects: list[ExternalProjectConfig] = []
+    plugins: list[ExternalPluginConfig] = []
     for entry in raw_items:
+        if isinstance(entry, str):
+            cleaned = entry.strip()
+            if cleaned:
+                plugins.append(ExternalPluginConfig(path=cleaned))
+            continue
         if not isinstance(entry, dict):
             continue
+        plugin_path = str(entry.get("path", "")).strip()
         proj_id = str(entry.get("id", "")).strip()
-        if not proj_id:
+        if not plugin_path and not proj_id:
             continue
         name = str(entry.get("name", proj_id)).strip() or proj_id
         description = str(entry.get("description", "")).strip()
@@ -193,56 +176,49 @@ def _parse_external_projects(raw_items: Any) -> list[ExternalProjectConfig]:
             timeout_s = max(5, int(entry.get("timeout_s", 120)))
         except (TypeError, ValueError):
             timeout_s = 120
-        projects.append(
-            ExternalProjectConfig(
+        plugins.append(
+            ExternalPluginConfig(
                 id=proj_id,
                 name=name,
                 description=description,
+                path=plugin_path,
                 cwd=cwd,
                 command=command,
                 timeout_s=timeout_s,
             )
         )
-    return projects
+    return plugins
 
 
 def _apply_env_overrides(cfg: AppConfig) -> AppConfig:
     env = os.environ
-    if host := env.get("PINEA_DECK_HOST", "").strip():
-        cfg.server.host = host
-    if port_raw := env.get("PINEA_DECK_PORT", "").strip():
+    if env.get("PINEA_DECK_HOST"):
+        cfg.server.host = env["PINEA_DECK_HOST"].strip()
+    if env.get("PINEA_DECK_PORT"):
         try:
-            cfg.server.port = int(port_raw)
-        except ValueError as exc:
-            raise ValueError(f"无效环境变量 PINEA_DECK_PORT: {port_raw!r}") from exc
-    if interval_raw := env.get("PINEA_DECK_TELEMETRY_INTERVAL", "").strip():
+            cfg.server.port = int(env["PINEA_DECK_PORT"].strip())
+        except ValueError:
+            pass
+    if env.get("PINEA_DECK_BOARD_HOSTS"):
+        hosts = _as_str_list(env["PINEA_DECK_BOARD_HOSTS"], cfg.board.hosts)
+        if hosts:
+            cfg.board.hosts = hosts
+    if env.get("PINEA_DECK_BOARD_PORT"):
         try:
-            cfg.telemetry.interval_s = max(0.2, float(interval_raw))
-        except ValueError as exc:
-            raise ValueError(f"无效环境变量 PINEA_DECK_TELEMETRY_INTERVAL: {interval_raw!r}") from exc
-    if host_label := env.get("PINEA_DECK_HOST_LABEL", "").strip():
-        cfg.telemetry.host_label = host_label
-    if hosts_raw := env.get("PINEA_DECK_BOARD_HOSTS", "").strip():
-        parsed_hosts = [item.strip() for item in hosts_raw.split(",") if item.strip()]
-        if parsed_hosts:
-            cfg.board.hosts = parsed_hosts
-    if board_port_raw := env.get("PINEA_DECK_BOARD_PORT", "").strip():
+            port_val = int(env["PINEA_DECK_BOARD_PORT"].strip())
+            if 1 <= port_val <= 65535:
+                cfg.board.port = port_val
+        except ValueError:
+            pass
+    if env.get("PINEA_DECK_BOARD_USER"):
+        cfg.board.user = env["PINEA_DECK_BOARD_USER"].strip()
+    if env.get("PINEA_DECK_SSH_KEY_PATH"):
+        cfg.board.ssh_key_path = env["PINEA_DECK_SSH_KEY_PATH"].strip()
+    if env.get("PINEA_DECK_CONNECT_TIMEOUT"):
         try:
-            parsed_port = int(board_port_raw)
-        except ValueError as exc:
-            raise ValueError(f"无效环境变量 PINEA_DECK_BOARD_PORT: {board_port_raw!r}") from exc
-        if not (1 <= parsed_port <= 65535):
-            raise ValueError(f"环境变量 PINEA_DECK_BOARD_PORT 超出合法范围 (1-65535): {parsed_port}")
-        cfg.board.port = parsed_port
-    if board_user := env.get("PINEA_DECK_BOARD_USER", "").strip():
-        cfg.board.user = board_user
-    if ssh_key_path := env.get("PINEA_DECK_SSH_KEY_PATH", "").strip():
-        cfg.board.ssh_key_path = ssh_key_path
-    if timeout_raw := env.get("PINEA_DECK_CONNECT_TIMEOUT", "").strip():
-        try:
-            cfg.board.connect_timeout_s = max(1, int(timeout_raw))
-        except ValueError as exc:
-            raise ValueError(f"无效环境变量 PINEA_DECK_CONNECT_TIMEOUT: {timeout_raw!r}") from exc
+            cfg.board.connect_timeout_s = max(1, int(env["PINEA_DECK_CONNECT_TIMEOUT"].strip()))
+        except ValueError:
+            pass
     return cfg
 
 
@@ -250,28 +226,19 @@ def load_config(
     product_root: Path | None = None,
     local_override_path: Path | None = None,
 ) -> AppConfig:
-    """加载 config.yaml、合并 config.local.yaml，并应用 PINEA_DECK_* 环境变量覆盖。"""
+    """加载 config.yaml，合并 config.local.yaml 与 PINEA_DECK_* 环境变量覆盖。"""
     root = (product_root or get_product_root()).resolve()
-    merged = _load_yaml_dict(root / "config.yaml")
+    base_dict = _load_yaml_dict(root / "config.yaml")
+    local_dict = _load_yaml_dict(root / "config.local.yaml")
+    merged = _merge_config_dict(base_dict, local_dict)
 
-    default_local = root / "config.local.yaml"
-    if default_local.is_file():
-        merged = _merge_config_dict(merged, _load_yaml_dict(default_local))
-
-    env_cfg_path = os.environ.get("PINEA_DECK_CONFIG", "").strip()
-    if env_cfg_path:
-        extra_path = Path(env_cfg_path).expanduser()
-        if not extra_path.is_file():
-            raise FileNotFoundError(f"PINEA_DECK_CONFIG 指定的配置文件不存在: {extra_path}")
-        merged = _merge_config_dict(merged, _load_yaml_dict(extra_path))
-
+    extra_env_path = os.environ.get("PINEA_DECK_CONFIG", "").strip()
+    if extra_env_path:
+        merged = _merge_config_dict(merged, _load_yaml_dict(Path(extra_env_path).expanduser()))
     if local_override_path is not None:
-        if not local_override_path.is_file():
-            raise FileNotFoundError(f"指定的本地覆盖配置文件不存在: {local_override_path}")
-        merged = _merge_config_dict(merged, _load_yaml_dict(local_override_path))
+        merged = _merge_config_dict(merged, _load_yaml_dict(local_override_path.expanduser()))
 
     server_raw = merged.get("server") if isinstance(merged.get("server"), dict) else {}
-    telemetry_raw = merged.get("telemetry") if isinstance(merged.get("telemetry"), dict) else {}
     board_raw = merged.get("board") if isinstance(merged.get("board"), dict) else {}
     mirror_raw = merged.get("mirror") if isinstance(merged.get("mirror"), dict) else {}
 
@@ -279,19 +246,7 @@ def load_config(
         host=str(server_raw.get("host", "0.0.0.0")).strip() or "0.0.0.0",
         port=int(server_raw.get("port", 8895)),
     )
-    telemetry_cfg = TelemetryConfig(
-        interval_s=max(0.2, float(telemetry_raw.get("interval_s", 1.0))),
-        host_label=str(telemetry_raw.get("host_label", "")).strip(),
-        ignored_nic_prefixes=_as_str_list(
-            telemetry_raw.get("ignored_nic_prefixes"), list(DEFAULT_IGNORED_NIC_PREFIXES)
-        ),
-        ignored_ip_prefixes=_as_str_list(
-            telemetry_raw.get("ignored_ip_prefixes"), list(DEFAULT_IGNORED_IP_PREFIXES)
-        ),
-        preferred_nic_prefixes=_as_str_list(
-            telemetry_raw.get("preferred_nic_prefixes"), list(DEFAULT_PREFERRED_NIC_PREFIXES)
-        ),
-    )
+
     raw_port = int(board_raw.get("port", 22))
     clean_port = raw_port if 1 <= raw_port <= 65535 else 22
     raw_auth_mode = str(board_raw.get("auth_mode", "key")).strip().lower()
@@ -324,10 +279,9 @@ def load_config(
 
     cfg = AppConfig(
         server=server_cfg,
-        telemetry=telemetry_cfg,
         board=board_cfg,
         mirror=mirror_cfg,
-        external_projects=_parse_external_projects(merged.get("external_projects")),
+        external_plugins=_parse_external_plugins(merged.get("external_plugins")),
         product_root=root,
     )
     return _apply_env_overrides(cfg)

@@ -35,6 +35,8 @@
     boardOnline: false,
     boardStatus: null,
     boardApps: null,
+    plugins: [],
+    activeSettingsPluginId: "",
     busyAction: false,
     logs: [],
     queuedToasts: [],
@@ -138,8 +140,7 @@
       "btn-mirror-label",
       "btn-deploy-menu",
       "deploy-menu",
-      "btn-deploy-deck",
-      "external-projects-bar",
+      "plugins-menu-list",
       "btn-theme-toggle",
       "icon-theme-sun",
       "icon-theme-moon",
@@ -289,6 +290,14 @@
       "btn-log-clear",
       "log-drawer",
       "log-list",
+      "plugin-settings-dialog",
+      "plugin-settings-form",
+      "plugin-settings-title",
+      "plugin-settings-version",
+      "plugin-settings-fields",
+      "plugin-settings-feedback",
+      "btn-plugin-settings-cancel",
+      "btn-plugin-settings-save",
       "shortcut-dialog",
     ];
     for (const id of ids) {
@@ -319,7 +328,7 @@
     }
   }
 
-  /* ==================== 外观主题（LightUI 炭黑 / 白昼） ==================== */
+  /* ==================== 外观主题（炭黑 / 白昼） ==================== */
   function applyTheme(nextTheme) {
     const dark = nextTheme !== "light";
     state.theme = dark ? "dark" : "light";
@@ -1237,9 +1246,7 @@
       els["board-offline-reason"].textContent = (data && data.error) || "未检测到松果 CAM";
     }
 
-    const endpoints = (data && data.server_endpoints) || {};
-    if (els["endpoint-usb"]) els["endpoint-usb"].textContent = endpoints.usb || "未检测到";
-    if (els["endpoint-lan"]) els["endpoint-lan"].textContent = endpoints.lan || "未检测到";
+    updatePairingEndpointsFromPlugins();
     if (els["pairing-dialog"] && els["pairing-dialog"].open) renderPairingQr();
 
     const health = (data && data.health) || null;
@@ -2183,7 +2190,7 @@
       if (firstHit) selectGroup(firstHit);
     }
 
-    renderExternalProjects(Array.isArray(data && data.external_projects) ? data.external_projects : []);
+    renderPluginsMenu(state.plugins);
 
     for (const key of GROUPS) {
       renderAppGroup(key, filteredMap[key], data);
@@ -2204,45 +2211,235 @@
     requestAnimationFrame(positionTabIndicator);
   }
 
-  function renderExternalProjects(projects) {
-    const bar = els["external-projects-bar"];
-    if (!bar) return;
+  function updatePairingEndpointsFromPlugins() {
+    const pairingPlugin = (state.plugins || []).find(
+      (p) => p && p.pairing && (p.pairing.usb || p.pairing.lan),
+    );
+    const endpoints = (pairingPlugin && pairingPlugin.pairing) || {};
+    if (els["endpoint-usb"]) els["endpoint-usb"].textContent = endpoints.usb || "未检测到";
+    if (els["endpoint-lan"]) els["endpoint-lan"].textContent = endpoints.lan || "未检测到";
+  }
 
-    if (!projects || projects.length === 0) {
-      bar.replaceChildren();
-      bar.hidden = true;
+  function createGearIconSvg() {
+    const svg = svgEl("svg", {
+      viewBox: "0 0 16 16",
+      width: 14,
+      height: 14,
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.35",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    });
+    svg.append(
+      svgEl("circle", { cx: 8, cy: 8, r: 2.3 }),
+      svgEl("path", {
+        d: "M8 2.2v1.4M8 12.4v1.4M2.2 8h1.4M12.4 8h1.4M3.9 3.9l1 1M11.1 11.1l1 1M12.1 3.9l-1 1M4.9 11.1l-1 1",
+      }),
+    );
+    return svg;
+  }
+
+  function renderPluginsMenu(plugins) {
+    const list = els["plugins-menu-list"];
+    if (!list) return;
+    if (!Array.isArray(plugins) || plugins.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "plugin-menu-empty";
+      empty.textContent = "暂无已发现插件";
+      list.replaceChildren(empty);
       return;
     }
 
+    const installedIds = new Set(getAllAppsMap().keys());
     const frag = document.createDocumentFragment();
-    for (const proj of projects) {
-      if (!proj || !proj.id) continue;
+    for (const plugin of plugins) {
+      if (!plugin || !plugin.id) continue;
+      const row = document.createElement("div");
+      row.className = "plugin-menu-row";
+
+      const canDeploy = plugin.available !== false && (plugin.has_board || plugin.kind === "external_command");
+      const isInstalled = Boolean(plugin.board_app_id && installedIds.has(plugin.board_app_id));
+
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "menu-item";
       btn.setAttribute("role", "menuitem");
-      btn.dataset.externalId = String(proj.id);
-      btn.dataset.available = proj.available === false ? "false" : "true";
-      btn.disabled = proj.available === false || state.busyAction;
+      btn.dataset.pluginId = String(plugin.id);
+      btn.dataset.canDeploy = canDeploy ? "true" : "false";
+      btn.disabled = state.busyAction || !canDeploy || (plugin.kind === "native_app" && !state.boardOnline);
 
       const main = document.createElement("span");
       main.className = "menu-item-main";
-      main.textContent = proj.name || proj.id;
+      main.textContent = plugin.name || plugin.id;
 
       const sub = document.createElement("span");
       sub.className = "menu-item-sub";
-      sub.textContent = proj.available === false ? "不可用" : "部署";
+      if (!canDeploy) {
+        sub.textContent = "不可用";
+      } else if (plugin.kind === "native_app") {
+        sub.textContent = isInstalled ? "更新" : "部署";
+      } else {
+        sub.textContent = "外部部署";
+      }
 
       btn.append(main, sub);
       btn.addEventListener("click", () => {
         closeAllMenus();
-        void handleDeployExternal(proj, btn);
+        void handleDeployPlugin(plugin, btn);
       });
-      frag.append(btn);
+      row.append(btn);
+
+      if (Array.isArray(plugin.settings_schema) && plugin.settings_schema.length > 0) {
+        const gearBtn = document.createElement("button");
+        gearBtn.type = "button";
+        gearBtn.className = "plugin-menu-gear";
+        gearBtn.title = `配置 ${plugin.name || plugin.id}`;
+        gearBtn.setAttribute("aria-label", `配置 ${plugin.name || plugin.id}`);
+        gearBtn.append(createGearIconSvg());
+        gearBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          closeAllMenus();
+          openPluginSettingsDialog(plugin);
+        });
+        row.append(gearBtn);
+      }
+
+      frag.append(row);
+    }
+    list.replaceChildren(frag);
+  }
+
+  function setPluginSettingsFeedback(tone, text) {
+    const box = els["plugin-settings-feedback"];
+    if (!box) return;
+    if (!text) {
+      box.hidden = true;
+      box.textContent = "";
+      box.className = "conn-feedback";
+      return;
+    }
+    box.hidden = false;
+    box.textContent = text;
+    box.className = tone ? `conn-feedback is-${tone}` : "conn-feedback";
+  }
+
+  function openPluginSettingsDialog(plugin) {
+    const dialog = els["plugin-settings-dialog"];
+    const fieldsBox = els["plugin-settings-fields"];
+    if (!dialog || !fieldsBox || typeof dialog.showModal !== "function") return;
+    state.activeSettingsPluginId = plugin.id;
+    if (els["plugin-settings-title"]) els["plugin-settings-title"].textContent = `${plugin.name || plugin.id} 设置`;
+    if (els["plugin-settings-version"]) els["plugin-settings-version"].textContent = `v${plugin.version || "0.1.0"}`;
+    setPluginSettingsFeedback("", "");
+
+    const frag = document.createDocumentFragment();
+    const values = plugin.settings || {};
+    for (const field of plugin.settings_schema || []) {
+      const wrap = document.createElement("div");
+      wrap.className = "form-field";
+      const inputId = `ps-${plugin.id}-${field.key}`;
+
+      if (field.type === "boolean") {
+        const checkLabel = document.createElement("label");
+        checkLabel.className = "check-row";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.id = inputId;
+        cb.dataset.settingKey = field.key;
+        cb.dataset.settingType = field.type;
+        cb.checked = Boolean(values[field.key] ?? field.default);
+        const span = document.createElement("span");
+        span.textContent = field.label || field.key;
+        checkLabel.append(cb, span);
+        wrap.append(checkLabel);
+      } else {
+        const label = document.createElement("label");
+        label.className = "form-label";
+        label.htmlFor = inputId;
+        label.textContent = field.label || field.key;
+
+        const input = document.createElement("input");
+        input.id = inputId;
+        input.className = "form-input";
+        input.dataset.settingKey = field.key;
+        input.dataset.settingType = field.type;
+        if (field.placeholder) input.placeholder = field.placeholder;
+
+        const curVal = values[field.key] !== undefined ? values[field.key] : field.default;
+        if (field.type === "number" || field.type === "integer") {
+          input.type = "number";
+          if (field.min !== null && field.min !== undefined) input.min = String(field.min);
+          if (field.max !== null && field.max !== undefined) input.max = String(field.max);
+          if (field.step !== null && field.step !== undefined) input.step = String(field.step);
+          input.value = curVal !== null && curVal !== undefined ? String(curVal) : "";
+        } else if (field.type === "string_list") {
+          input.type = "text";
+          input.value = Array.isArray(curVal) ? curVal.join(", ") : String(curVal || "");
+        } else {
+          input.type = "text";
+          input.value = curVal !== null && curVal !== undefined ? String(curVal) : "";
+        }
+        wrap.append(label, input);
+      }
+
+      if (field.description) {
+        const desc = document.createElement("p");
+        desc.className = "plugin-setting-desc";
+        desc.textContent = field.description;
+        wrap.append(desc);
+      }
+      frag.append(wrap);
     }
 
-    bar.replaceChildren(frag);
-    bar.hidden = bar.childElementCount === 0;
+    fieldsBox.replaceChildren(frag);
+    if (!dialog.open) dialog.showModal();
+  }
+
+  async function handlePluginSettingsSubmit(event) {
+    event.preventDefault();
+    const pluginId = state.activeSettingsPluginId;
+    const fieldsBox = els["plugin-settings-fields"];
+    if (!pluginId || !fieldsBox) return;
+
+    const payload = {};
+    for (const input of fieldsBox.querySelectorAll("[data-setting-key]")) {
+      const key = input.dataset.settingKey;
+      const type = input.dataset.settingType;
+      if (type === "boolean") {
+        payload[key] = Boolean(input.checked);
+      } else if (type === "integer") {
+        payload[key] = Number.parseInt(input.value, 10);
+      } else if (type === "number") {
+        payload[key] = Number.parseFloat(input.value);
+      } else if (type === "string_list") {
+        payload[key] = input.value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+      } else {
+        payload[key] = input.value.trim();
+      }
+    }
+
+    if (els["btn-plugin-settings-save"]) els["btn-plugin-settings-save"].disabled = true;
+    try {
+      const res = await apiRequest(`/api/plugins/${encodeURIComponent(pluginId)}/settings`, {
+        method: "PUT",
+        body: { settings: payload },
+        timeoutMs: 10000,
+      });
+      notify("ok", (res && res.message) || "插件配置已保存");
+      if (els["plugin-settings-dialog"] && els["plugin-settings-dialog"].open) {
+        els["plugin-settings-dialog"].close();
+      }
+      await Promise.all([refreshPlugins(), fetchTelemetryOnce()]);
+    } catch (err) {
+      setPluginSettingsFeedback("error", err.message || "保存失败");
+    } finally {
+      if (els["btn-plugin-settings-save"]) els["btn-plugin-settings-save"].disabled = false;
+    }
   }
 
   function createTrashIconSvg() {
@@ -2429,8 +2626,7 @@
     if (els["btn-refresh"]) els["btn-refresh"].disabled = busy;
     if (els["btn-reboot"]) els["btn-reboot"].disabled = busy || !online;
     if (els["btn-poweroff"]) els["btn-poweroff"].disabled = busy || !online;
-    if (els["btn-deploy-menu"]) els["btn-deploy-menu"].disabled = busy || !online;
-    if (els["btn-deploy-deck"]) els["btn-deploy-deck"].disabled = busy || !online;
+    if (els["btn-deploy-menu"]) els["btn-deploy-menu"].disabled = busy;
 
     const fgApp = getCurrentForegroundApp();
     const onLauncher = !fgApp || fgApp === "launcher";
@@ -2452,9 +2648,11 @@
       els["btn-cleanup-custom"].disabled = busy || !online || customApps.length === 0;
     }
 
-    if (els["external-projects-bar"]) {
-      for (const btn of els["external-projects-bar"].querySelectorAll("button")) {
-        btn.disabled = busy || btn.dataset.available === "false";
+    if (els["plugins-menu-list"]) {
+      for (const btn of els["plugins-menu-list"].querySelectorAll("button[data-plugin-id]")) {
+        const plugin = (state.plugins || []).find((p) => p.id === btn.dataset.pluginId);
+        const needOnline = plugin && plugin.kind === "native_app";
+        btn.disabled = busy || btn.dataset.canDeploy === "false" || (needOnline && !online);
       }
     }
 
@@ -2654,33 +2852,21 @@
     );
   }
 
-  async function handleDeployPineaDeck(triggerBtn = null) {
-    await withBoardAction(
-      "部署 Pinea Deck 副屏",
-      async () => {
-        await apiRequest("/api/board/deploy/pinea_deck", {
-          method: "POST",
-          body: { launch: true },
-          timeoutMs: 60000,
-        });
-        notify("ok", "Pinea Deck 副屏已部署并启动");
-        focusMirrorForAppSwitch("Pinea Deck 副屏", "pinea_deck");
-        await refreshBoardAll();
-      },
-      { triggerBtn },
-    );
-  }
-
-  async function handleDeployExternal(project, triggerBtn = null) {
-    const label = project.name || project.id;
+  async function handleDeployPlugin(plugin, triggerBtn = null) {
+    const label = plugin.name || plugin.id;
+    const isNative = plugin.kind === "native_app";
     await withBoardAction(
       `部署 ${label}`,
       async () => {
-        await apiRequest(`/api/board/deploy/external/${encodeURIComponent(project.id)}`, {
+        const res = await apiRequest(`/api/plugins/${encodeURIComponent(plugin.id)}/deploy`, {
           method: "POST",
-          timeoutMs: 120000,
+          body: { launch: isNative },
+          timeoutMs: isNative ? 60000 : 120000,
         });
-        notify("ok", `${label} 已部署`);
+        notify("ok", (res && res.message) || `${label} 已部署`);
+        if (isNative && plugin.board_app_id) {
+          focusMirrorForAppSwitch(label, plugin.board_app_id);
+        }
         await refreshBoardAll();
       },
       { triggerBtn },
@@ -2741,7 +2927,7 @@
     if (!confirmed) return;
 
     await withBoardAction(isReboot ? "重启设备" : "安全关机", async () => {
-      await apiRequest(`/api/board/power/${encodeURIComponent(action)}`, { method: "POST" });
+      await apiRequest("/api/board/power", { method: "POST", body: { action } });
       if (!isReboot) {
         stopRebootRecoveryProbe();
         if (state.mirror.expanded) setMirrorExpanded(false);
@@ -2820,9 +3006,24 @@
   }
 
   /* ==================== 轮询同步 ==================== */
-  async function fetchTelemetryOnce() {
+  async function refreshPlugins() {
     try {
-      const data = await apiRequest("/api/telemetry", { timeoutMs: 4000 });
+      const data = await apiRequest("/api/plugins", { timeoutMs: 8000 });
+      state.plugins = Array.isArray(data && data.plugins) ? data.plugins : [];
+      renderPluginsMenu(state.plugins);
+      updatePairingEndpointsFromPlugins();
+      if (els["pairing-dialog"] && els["pairing-dialog"].open) renderPairingQr();
+    } catch (err) {
+      appendLog("error", `读取插件列表失败：${err.message || err}`);
+    }
+  }
+
+  async function fetchTelemetryOnce() {
+    const hasMonitor =
+      state.plugins.length === 0 || state.plugins.some((p) => p && p.id === "sys_monitor" && p.has_host);
+    if (!hasMonitor) return;
+    try {
+      const data = await apiRequest("/api/plugins/sys_monitor/telemetry", { timeoutMs: 4000 });
       renderTelemetry(data);
     } catch (err) {
       renderTelemetryError(err);
@@ -2861,7 +3062,6 @@
         online: false,
         link_type: "offline",
         error: err.message || "无法连接松果 CAM",
-        server_endpoints: (state.boardStatus && state.boardStatus.server_endpoints) || {},
       });
     }
   }
@@ -2874,14 +3074,13 @@
       renderBoardApps({
         online: false,
         groups: { custom: [], modelbest: [], sipeed: [] },
-        external_projects: [],
       });
       appendLog("error", `读取应用失败：${err.message || err}`);
     }
   }
 
   async function refreshBoardAll() {
-    await Promise.all([refreshBoardStatus(), refreshBoardApps()]);
+    await Promise.all([refreshBoardStatus(), refreshBoardApps(), refreshPlugins()]);
   }
 
   function scheduleBoardLoop() {
@@ -4059,10 +4258,14 @@
         void handleCleanupCustom();
       });
     }
-    if (els["btn-deploy-deck"]) {
-      els["btn-deploy-deck"].addEventListener("click", () => {
-        closeAllMenus();
-        void handleDeployPineaDeck(els["btn-deploy-deck"]);
+    if (els["plugin-settings-form"]) {
+      els["plugin-settings-form"].addEventListener("submit", (ev) => void handlePluginSettingsSubmit(ev));
+    }
+    if (els["btn-plugin-settings-cancel"]) {
+      els["btn-plugin-settings-cancel"].addEventListener("click", () => {
+        if (els["plugin-settings-dialog"] && els["plugin-settings-dialog"].open) {
+          els["plugin-settings-dialog"].close();
+        }
       });
     }
 

@@ -1,0 +1,8 @@
+id: sys_monitor
+name: System Monitor
+name[zh]: 系统监控
+version: 0.2.0
+author: PineaDeck
+icon: icon.png
+desc: Dark Bento desktop system monitor and minimalist clock
+desc[zh]: 深色 Bento 桌面性能副屏与时钟

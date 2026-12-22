@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pinea-deck"
-version = "0.1.0"
-description = "Cross-platform host telemetry hub and board manager for Pinea Deck."
+version = "0.2.0"
+description = "Native plugin platform and hardware workbench for PineCAM (MaixCAM2 / AX630C)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -43,4 +43,4 @@ target-version = "py310"
 select = ["E4", "E7", "E9", "F", "B"]
 
 [tool.ruff.lint.per-file-ignores]
-"board/*.py" = ["E402"]
+"plugins/*/board/*.py" = ["E402"]

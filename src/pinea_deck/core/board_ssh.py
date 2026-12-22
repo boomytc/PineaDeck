@@ -22,8 +22,8 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from pinea_deck.config import AppConfig, BoardConfig, ExternalProjectConfig, save_local_board_config
-from pinea_deck.telemetry import USB_BOARD_IP_PREFIXES, detect_server_endpoints
+from pinea_deck.config import AppConfig, BoardConfig, save_local_board_config
+from pinea_deck.core.net_endpoints import detect_host_ips, is_usb_host
 
 APP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 MAIXAPP_PATH_RE = re.compile(r"/maixapp/apps/([A-Za-z0-9_.-]+)/")
@@ -34,7 +34,6 @@ VALID_AUTH_MODES = frozenset({"key", "password"})
 IMMUTABLE_PROTECTED_APP_IDS = frozenset({"launcher", "settings", "app_store"})
 IMMUTABLE_PROTECTED_AUTHOR_KEYWORDS = ("sipeed", "modelbest", "neucrack")
 VALID_POWER_ACTIONS = frozenset({"poweroff", "reboot"})
-BOARD_ARCHIVE_EXCLUDE_NAMES = frozenset({"__pycache__", ".DS_Store", "data"})
 ICON_MEDIA_TYPES: dict[str, str] = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -402,11 +401,6 @@ def parse_icon_stats(text: str) -> dict[str, tuple[str, str]]:
     return stats
 
 
-def is_usb_host(host: str) -> bool:
-    """判断目标主机地址是否属于板端 USB 直连网段。"""
-    return any(host.startswith(prefix) for prefix in USB_BOARD_IP_PREFIXES)
-
-
 def prioritize_hosts(hosts: list[str]) -> list[str]:
     """将 USB 直连地址排在 Wi-Fi 地址之前并去重。"""
     usb_hosts: list[str] = []
@@ -650,43 +644,28 @@ def parse_app_info(
     return groups
 
 
-def create_board_archive(board_dir: Path) -> bytes:
-    """将本地 `board/` 目录打包为 gzip tar 字节流，跳过缓存与板端私有 data/。"""
-    if not board_dir.is_dir():
-        raise FileNotFoundError(f"未找到板端源码目录: {board_dir}")
-    if not (board_dir / "app.yaml").is_file() or not (board_dir / "main.py").is_file():
-        raise FileNotFoundError(f"板端目录缺少 app.yaml 或 main.py: {board_dir}")
-
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for path in sorted(board_dir.rglob("*")):
-            rel = path.relative_to(board_dir)
-            if any(part in BOARD_ARCHIVE_EXCLUDE_NAMES for part in rel.parts):
-                continue
-            if path.suffix in {".pyc", ".pyo"}:
-                continue
-            tar.add(path, arcname=rel.as_posix(), recursive=False)
-    return buf.getvalue()
-
-
 def build_deploy_remote_script(
     apps_dir: str,
-    telemetry_url: str,
+    app_id: str,
+    endpoint_url: str = "",
     *,
     fallback_urls: Iterable[str] = (),
 ) -> str:
-    """构造板端 staging 解包、保留 data/、更新主/备遥测地址、原子替换与同步脚本。"""
+    """构造板端 staging 解包、保留 data/、更新主/备端点地址、原子替换与同步脚本。"""
+    clean_app_id = validate_app_id(app_id)
     quoted_apps_dir = shlex.quote(apps_dir)
-    quoted_url = shlex.quote(telemetry_url)
-    clean_fallbacks = [str(u).strip() for u in fallback_urls if str(u).strip() and str(u).strip() != telemetry_url]
+    quoted_app_id = shlex.quote(clean_app_id)
+    quoted_url = shlex.quote(endpoint_url)
+    clean_fallbacks = [str(u).strip() for u in fallback_urls if str(u).strip() and str(u).strip() != endpoint_url]
     quoted_fallbacks = shlex.quote(json.dumps(clean_fallbacks, ensure_ascii=False))
     return (
         "set -eu; "
         f"APPS_DIR={quoted_apps_dir}; "
-        'TARGET="$APPS_DIR/pinea_deck"; '
-        'STAGE="$APPS_DIR/.pinea_deck.staging.$$"; '
-        'BACKUP="$APPS_DIR/.pinea_deck.prev.$$"; '
-        f"TELEMETRY_URL={quoted_url}; "
+        f"APP_ID={quoted_app_id}; "
+        'TARGET="$APPS_DIR/$APP_ID"; '
+        'STAGE="$APPS_DIR/.$APP_ID.staging.$$"; '
+        'BACKUP="$APPS_DIR/.$APP_ID.prev.$$"; '
+        f"ENDPOINT_URL={quoted_url}; "
         f"FALLBACK_URLS={quoted_fallbacks}; "
         'cleanup() { rm -rf "$STAGE"; }; '
         "trap cleanup EXIT; "
@@ -696,7 +675,7 @@ def build_deploy_remote_script(
         'if [ -d "$TARGET/data" ]; then '
         '  cp -a "$TARGET/data/." "$STAGE/data/" 2>/dev/null || cp -r "$TARGET/data/." "$STAGE/data/" || true; '
         "fi; "
-        'if [ -n "$TELEMETRY_URL" ]; then '
+        'if [ -n "$ENDPOINT_URL" ]; then '
         "  python3 -c 'import json, os, sys\n"
         "p, url, fb_raw = sys.argv[1], sys.argv[2], sys.argv[3]\n"
         "d = {}\n"
@@ -706,7 +685,7 @@ def build_deploy_remote_script(
         "      loaded = json.load(f)\n"
         "    if isinstance(loaded, dict): d = loaded\n"
         "  except Exception: d = {}\n"
-        "d[\"telemetry_url\"] = url\n"
+        "d[\"endpoint_url\"] = url\n"
         "fbs = [u for u in json.loads(fb_raw) if isinstance(u, str) and u.strip() and u.strip() != url]\n"
         "if fbs: d[\"fallback_urls\"] = fbs\n"
         "else: d.pop(\"fallback_urls\", None)\n"
@@ -716,7 +695,7 @@ def build_deploy_remote_script(
         "  f.flush()\n"
         "  os.fsync(f.fileno())\n"
         "os.replace(t, p)\n' "
-        '"$STAGE/data/config.json" "$TELEMETRY_URL" "$FALLBACK_URLS"; '
+        '"$STAGE/data/config.json" "$ENDPOINT_URL" "$FALLBACK_URLS"; '
         "fi; "
         'rm -rf "$BACKUP"; '
         'if [ -e "$TARGET" ]; then mv "$TARGET" "$BACKUP"; fi; '
@@ -1413,11 +1392,9 @@ class BoardSSHManager:
             self._last_active_host = ""
 
         save_local_board_config(self._product_root, candidate)
-        deck_synced = self.sync_deck_telemetry_endpoints()
         info = self.get_connection_config()
         info["ok"] = True
         info["key_installed"] = key_installed
-        info["deck_synced"] = deck_synced
         info["message"] = (
             "已写入免密公钥并保存连接配置"
             if key_installed
@@ -1429,36 +1406,25 @@ class BoardSSHManager:
         )
         return info
 
-    def _resolve_deck_endpoint_pair(self, active_host: str) -> tuple[str, list[str]]:
-        endpoints = self._server_endpoints()
-        usb_url = str(endpoints.get("usb") or "").strip()
-        lan_url = str(endpoints.get("lan") or "").strip()
-        if is_usb_host(active_host):
-            primary = usb_url or lan_url
-            fallbacks = [u for u in (lan_url,) if u and u != primary]
-        else:
-            primary = lan_url or usb_url
-            fallbacks = [u for u in (usb_url,) if u and u != primary]
-        return primary, fallbacks
-
-    def sync_deck_telemetry_endpoints(self, *, host: str | None = None) -> bool:
-        """若板端已安装 Pinea Deck 副屏，自动同步当前最新主/备采集地址（副屏 1s 内热切）。"""
-        endpoints = self._server_endpoints()
-        if not (endpoints.get("usb") or endpoints.get("lan")):
+    def sync_app_endpoints(
+        self,
+        app_id: str,
+        endpoint_url: str,
+        *,
+        fallback_urls: Iterable[str] = (),
+        host: str | None = None,
+    ) -> bool:
+        """若板端已安装指定原生应用，原子更新其 `data/config.json` 主/备端点（板端 1s 内无感热切）。"""
+        clean_id = validate_app_id(app_id)
+        if not endpoint_url.strip():
             return False
-        try:
-            active_host, _ = self.run_ssh("true", host=host, timeout_s=8)
-        except BoardError:
-            return False
-
-        primary, fallbacks = self._resolve_deck_endpoint_pair(active_host)
-        if not primary:
-            return False
-        self._last_active_host = active_host
+        clean_fallbacks = [str(u).strip() for u in fallback_urls if str(u).strip() and str(u).strip() != endpoint_url]
         sync_py = (
             "import json, os, sys\n"
             "app_dir, url, fb_raw = sys.argv[1], sys.argv[2], sys.argv[3]\n"
-            "if not os.path.isdir(app_dir): sys.exit(0)\n"
+            "if not os.path.isdir(app_dir):\n"
+            "  print('MISSING')\n"
+            "  sys.exit(0)\n"
             "data_dir = os.path.join(app_dir, 'data')\n"
             "os.makedirs(data_dir, exist_ok=True)\n"
             "p = os.path.join(data_dir, 'config.json')\n"
@@ -1470,10 +1436,10 @@ class BoardSSHManager:
             "    if isinstance(loaded, dict): d = loaded\n"
             "  except Exception: d = {}\n"
             "fbs = [u for u in json.loads(fb_raw) if isinstance(u, str) and u.strip() and u.strip() != url]\n"
-            "old_primary = str(d.get('telemetry_url') or '').strip()\n"
+            "old_primary = str(d.get('endpoint_url') or '').strip()\n"
             "if old_primary and old_primary != url and old_primary not in fbs:\n"
             "  fbs.append(old_primary)\n"
-            "d['telemetry_url'] = url\n"
+            "d['endpoint_url'] = url\n"
             "if fbs: d['fallback_urls'] = fbs[:2]\n"
             "else: d.pop('fallback_urls', None)\n"
             "t = p + '.tmp'\n"
@@ -1486,46 +1452,25 @@ class BoardSSHManager:
             "  os.sync()\n"
             "except Exception:\n"
             "  pass\n"
+            "print('SYNCED')\n"
         )
-        deck_dir = f"{self._config.board.apps_dir.rstrip('/')}/pinea_deck"
+        target_dir = f"{self._config.board.apps_dir.rstrip('/')}/{clean_id}"
         cmd = (
             f"python3 -c {shlex.quote(sync_py)} "
-            f"{shlex.quote(deck_dir)} "
-            f"{shlex.quote(primary)} "
-            f"{shlex.quote(json.dumps(fallbacks, ensure_ascii=False))}"
+            f"{shlex.quote(target_dir)} "
+            f"{shlex.quote(endpoint_url)} "
+            f"{shlex.quote(json.dumps(clean_fallbacks, ensure_ascii=False))}"
         )
         try:
-            self.run_ssh(cmd, host=active_host, timeout_s=10)
-            return True
+            active_host, proc = self.run_ssh(cmd, host=host, timeout_s=10)
+            self._last_active_host = active_host
+            return "SYNCED" in proc.stdout.decode("utf-8", errors="replace")
         except BoardError:
             return False
 
-    def _server_endpoints(self) -> dict[str, str]:
-        return detect_server_endpoints(
-            port=self._config.server.port,
-            telemetry_cfg=self._config.telemetry,
-        )
-
-    def _external_projects_summary(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "id": proj.id,
-                "name": proj.name,
-                "description": proj.description,
-                "available": proj.is_available(),
-            }
-            for proj in self._config.external_projects
-        ]
-
-    def _find_external_project(self, project_id: str) -> ExternalProjectConfig:
-        for proj in self._config.external_projects:
-            if proj.id == project_id:
-                return proj
-        raise KeyError(f"未在配置中登记该外部项目: {project_id}")
-
     def get_status(self) -> dict[str, Any]:
-        """采集板端连通性、链路类型、健康指标与本机推流端点。"""
-        endpoints = self._server_endpoints()
+        """采集板端连通性、链路类型、健康指标与主机 USB/LAN IP。"""
+        host_ips = detect_host_ips()
         empty_health = {
             "os_mem_used_mb": 0,
             "os_mem_avail_mb": 0,
@@ -1550,7 +1495,7 @@ class BoardSSHManager:
                 "link_type": "offline",
                 "error": str(exc),
                 "health": empty_health,
-                "server_endpoints": endpoints,
+                "host_ips": host_ips,
             }
 
         sections = _split_probe_sections(proc.stdout.decode("utf-8", errors="replace"))
@@ -1581,7 +1526,7 @@ class BoardSSHManager:
                 "foreground_app": foreground,
                 "busy_lock": busy_lock,
             },
-            "server_endpoints": endpoints,
+            "host_ips": host_ips,
         }
 
     def _load_saved_order(self) -> list[str]:
@@ -1669,9 +1614,8 @@ class BoardSSHManager:
         return True
 
     def list_apps(self) -> dict[str, Any]:
-        """解析板端 `/maixapp/apps/app.info` 并按组返回应用列表、桌面顺序与外部项目列表。"""
+        """解析板端 `/maixapp/apps/app.info` 并按组返回应用列表与桌面顺序。"""
         probe_cmd = build_apps_probe_script(self._config.board.apps_dir)
-        external_summary = self._external_projects_summary()
         saved_order = self._load_saved_order()
         try:
             active_host, proc = self.run_ssh(probe_cmd)
@@ -1685,7 +1629,6 @@ class BoardSSHManager:
                 "desktop_order": [],
                 "saved_order": saved_order,
                 "order_drifted": False,
-                "external_projects": external_summary,
             }
 
         self._last_active_host = active_host
@@ -1725,7 +1668,6 @@ class BoardSSHManager:
             "desktop_order": desktop_order,
             "saved_order": saved_order,
             "order_drifted": order_drifted,
-            "external_projects": external_summary,
         }
 
     def set_apps_order(self, order: list[str], *, reload_launcher: bool = True) -> dict[str, Any]:
@@ -2024,22 +1966,31 @@ class BoardSSHManager:
             "message": f"已通过 {active_host} 停止当前前台应用并返回桌面",
         }
 
-    def deploy_pinea_deck(self, *, launch: bool = True) -> dict[str, Any]:
-        """打包本地 `board/` 并原子部署到板端 `/maixapp/apps/pinea_deck`。"""
-        board_dir = self._product_root / "board"
-        archive_bytes = create_board_archive(board_dir)
-
-        # 先探测活跃链路以匹配 USB/LAN 对应的主/备本机 telemetry_url
-        active_host, _ = self.run_ssh("true")
-        telemetry_url, fallback_urls = self._resolve_deck_endpoint_pair(active_host)
+    def deploy_board_archive(
+        self,
+        app_id: str,
+        archive_bytes: bytes,
+        *,
+        endpoint_url: str = "",
+        fallback_urls: Iterable[str] = (),
+        launch: bool = True,
+        host: str | None = None,
+    ) -> dict[str, Any]:
+        """将任意原生插件 tar.gz 原子部署到板端 `/maixapp/apps/<app_id>` 并保留桌面顺序。"""
+        clean_id = validate_app_id(app_id)
+        if host:
+            active_host = host
+        else:
+            active_host, _ = self.run_ssh("true")
 
         remote_cmd = build_deploy_remote_script(
             self._config.board.apps_dir,
-            telemetry_url,
+            clean_id,
+            endpoint_url,
             fallback_urls=fallback_urls,
         )
         self.run_ssh(remote_cmd, stdin_bytes=archive_bytes, timeout_s=60, host=active_host)
-        self._invalidate_cached_icons(["pinea_deck"], remove_files=False)
+        self._invalidate_cached_icons([clean_id], remove_files=False)
         order_preserved = self._reapply_saved_order_if_needed(
             host=active_host,
             reload_launcher_if_fg=not launch,
@@ -2047,18 +1998,18 @@ class BoardSSHManager:
 
         launched = False
         if launch:
-            launch_cmd = build_stop_foreground_script(self._config.board.apps_dir, target_app_id="pinea_deck")
+            launch_cmd = build_stop_foreground_script(self._config.board.apps_dir, target_app_id=clean_id)
             self.run_ssh(launch_cmd, host=active_host)
             launched = True
 
         return {
             "ok": True,
-            "app_id": "pinea_deck",
-            "telemetry_url": telemetry_url,
+            "app_id": clean_id,
+            "endpoint_url": endpoint_url,
             "launched": launched,
             "order_preserved": order_preserved,
             "message": (
-                f"已部署 pinea_deck 至 {active_host}"
+                f"已部署 {clean_id} 至 {active_host}"
                 + (" 并已自动拉起" if launched else "")
             ),
         }
@@ -2170,50 +2121,6 @@ class BoardSSHManager:
             "ok": True,
             "removed": removable_ids,
             "message": f"已清理 {len(removable_ids)} 个自建应用: {', '.join(removable_ids)}",
-        }
-
-    def run_external_deploy(self, project_id: str) -> dict[str, Any]:
-        """仅执行已在配置中明确登记的外部项目部署命令。"""
-        proj = self._find_external_project(project_id)
-        cwd_path = proj.resolved_cwd()
-        if cwd_path is None or not cwd_path.is_dir():
-            raise FileNotFoundError(f"外部项目工作目录不存在: {proj.cwd or '(未配置)'}")
-        if not proj.command:
-            raise ValueError(f"外部项目未配置部署命令: {project_id}")
-
-        try:
-            proc = subprocess.run(
-                proj.command,
-                cwd=str(cwd_path),
-                capture_output=True,
-                text=True,
-                timeout=proj.timeout_s,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise BoardCommandError(f"外部项目部署超时 ({proj.timeout_s}s): {project_id}") from exc
-        except OSError as exc:
-            raise BoardCommandError(f"无法启动外部项目部署命令: {exc}") from exc
-
-        combined = proc.stdout
-        if proc.stderr:
-            combined = f"{combined}\n{proc.stderr}".strip() if combined else proc.stderr.strip()
-
-        if proc.returncode != 0:
-            raise BoardCommandError(
-                f"外部项目 {project_id} 部署失败 (exit={proc.returncode}): {combined or '无输出'}"
-            )
-
-        self._invalidate_cached_icons([project_id], remove_files=False)
-        try:
-            self._reapply_saved_order_if_needed(reload_launcher_if_fg=True)
-        except BoardError:
-            pass
-        return {
-            "ok": True,
-            "project_id": project_id,
-            "stdout": combined,
-            "message": f"外部项目 {proj.name} 部署完成",
         }
 
     def power_action(self, action: str) -> dict[str, Any]:

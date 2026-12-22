@@ -102,7 +102,6 @@ class _StubBoardManager:
 def _make_client() -> TestClient:
     app = create_app(
         config=AppConfig(product_root=PRODUCT_ROOT),
-        collector=_StubCollector(),  # type: ignore[arg-type]
         board_manager=_StubBoardManager(),  # type: ignore[arg-type]
     )
     return TestClient(app)
@@ -146,7 +145,7 @@ def test_index_and_static_assets_served() -> None:
         js_res = client.get("/static/app.js")
         assert js_res.status_code == 200
         assert "javascript" in js_res.headers["content-type"]
-        assert "/api/telemetry" in js_res.text
+        assert "/api/plugins" in js_res.text
 
 
 def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
@@ -155,6 +154,7 @@ def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
     # 原生 <dialog> 确认弹窗、设备连接弹窗、配对码弹窗、活动记录弹窗、快捷键弹窗及语义守卫
     assert '<dialog id="confirm-dialog"' in html
     assert '<dialog id="connection-dialog"' in html
+    assert '<dialog id="plugin-settings-dialog"' in html
     assert '<dialog id="pairing-dialog"' in html
     assert '<dialog id="activity-dialog"' in html
     assert '<dialog id="shortcut-dialog"' in html
@@ -173,8 +173,10 @@ def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
         "btn-mirror-toggle",
         "btn-deploy-menu",
         "deploy-menu",
-        "btn-deploy-deck",
-        "external-projects-bar",
+        "plugins-menu-list",
+        "plugin-settings-dialog",
+        "plugin-settings-form",
+        "plugin-settings-fields",
         "btn-theme-toggle",
         "btn-more-menu",
         "more-menu",
@@ -294,7 +296,8 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
 
     # 验证与后端 REST API 契约对齐
     required_endpoints = [
-        "/api/telemetry",
+        "/api/plugins",
+        "/api/plugins/sys_monitor/telemetry",
         "/api/board/status",
         "/api/board/connection",
         "/api/board/connection/test",
@@ -302,10 +305,8 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
         "/api/board/apps/stop",
         "/api/board/apps/order",
         "/api/board/apps/order/reset",
-        "/api/board/deploy/pinea_deck",
-        "/api/board/deploy/external/",
         "/api/board/cleanup",
-        "/api/board/power/",
+        "/api/board/power",
         "/api/board/mirror/ws",
         "/api/board/mirror/snapshot",
         "/api/board/input/key",
@@ -320,9 +321,9 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
     assert js.count("requestConfirmation(") >= 4
     assert "dialog.showModal()" in js
 
-    # 回归防线：replaceChildren(frag) 会清空 frag，必须检查 bar.childElementCount
-    assert "bar.hidden = bar.childElementCount === 0;" in js
-    assert "frag.childElementCount" not in js
+    # 回归防线：动态插件菜单使用安全 DOM 构造，禁用 innerHTML
+    assert "renderPluginsMenu(" in js
+    assert "openPluginSettingsDialog(" in js
 
     # 回归防线：GPU 摘要兼容 telemetry.py 的 util_percent / mem_used_mb / mem_total_mb / temp_c
     for field in ("util_percent", "mem_used_mb", "mem_total_mb", "temp_c"):

@@ -4,20 +4,21 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
+import sys
 
 import uvicorn
 
-from pinea_deck.board_ssh import BoardError, BoardSSHManager
 from pinea_deck.config import load_config
+from pinea_deck.core.board_ssh import BoardError, BoardSSHManager
+from pinea_deck.core.plugin_host import PluginHost
 from pinea_deck.server import create_app
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pinea-deck",
-        description="Pinea Deck 跨平台遥测与松果 CAM 板端管理工具",
+        description="Pinea Deck 松果 CAM 原生插件平台与设备工作台",
     )
     parser.add_argument(
         "--config",
@@ -28,18 +29,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    serve_parser = subparsers.add_parser("serve", help="启动 FastAPI 遥测与本机 Web 管理服务")
+    serve_parser = subparsers.add_parser("serve", help="启动基座与插件 FastAPI 服务")
     serve_parser.add_argument("--host", default=None, help="监听地址（默认读取配置）")
     serve_parser.add_argument("--port", type=int, default=None, help="监听端口（默认读取配置）")
 
     status_parser = subparsers.add_parser("status", help="查看松果 CAM 连接与健康状态")
     status_parser.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 格式输出")
 
-    deploy_parser = subparsers.add_parser("deploy-board", help="打包并原子部署 board/ 到板端 pinea_deck")
+    plugins_parser = subparsers.add_parser("plugins", help="管理与部署板端原生插件")
+    plugins_sub = plugins_parser.add_subparsers(dest="plugins_command", required=True)
+    plugins_sub.add_parser("list", help="列出全部已发现插件")
+    deploy_parser = plugins_sub.add_parser("deploy", help="打包并原子部署指定插件至松果 CAM")
+    deploy_parser.add_argument("plugin_id", help="插件 ID（如 sys_monitor）")
     deploy_parser.add_argument("--no-launch", action="store_true", help="仅部署不自动拉起应用")
 
     launch_parser = subparsers.add_parser("launch", help="拉起指定板端应用")
-    launch_parser.add_argument("app_id", help="板端应用 ID（如 pinea_deck）")
+    launch_parser.add_argument("app_id", help="板端应用 ID（如 sys_monitor）")
 
     cleanup_parser = subparsers.add_parser("cleanup", help="批量卸载全部自建应用（归还前一键复原）")
     cleanup_parser.add_argument("--yes", action="store_true", help="跳过交互确认直接清理")
@@ -86,14 +91,23 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_deploy_board(args: argparse.Namespace) -> int:
+def _cmd_plugins(args: argparse.Namespace) -> int:
     cfg = load_config(local_override_path=args.config)
     manager = BoardSSHManager(cfg)
-    result = manager.deploy_pinea_deck(launch=not args.no_launch)
-    print(result["message"])
-    if result.get("telemetry_url"):
-        print(f"板端遥测地址: {result['telemetry_url']}")
-    return 0
+    host = PluginHost(cfg, manager)
+    if args.plugins_command == "list":
+        for item in host.list_plugins():
+            print(f"- {item['id']} ({item['name']} v{item['version']}) [{item['source']}/{item['kind']}]")
+            if item["description"]:
+                print(f"  {item['description']}")
+        return 0
+    if args.plugins_command == "deploy":
+        result = host.deploy_plugin(args.plugin_id, launch=not args.no_launch)
+        print(result["message"])
+        if result.get("endpoint_url"):
+            print(f"板端采集端点: {result['endpoint_url']}")
+        return 0
+    return 1
 
 
 def _cmd_launch(args: argparse.Namespace) -> int:
@@ -133,8 +147,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_serve(args)
         if args.command == "status":
             return _cmd_status(args)
-        if args.command == "deploy-board":
-            return _cmd_deploy_board(args)
+        if args.command == "plugins":
+            return _cmd_plugins(args)
         if args.command == "launch":
             return _cmd_launch(args)
         if args.command == "cleanup":

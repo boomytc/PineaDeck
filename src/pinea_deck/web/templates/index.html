@@ -59,19 +59,14 @@
               aria-haspopup="menu"
               aria-expanded="false"
               aria-controls="deploy-menu"
-              disabled
             >
-              <span>部署</span>
+              <span>插件</span>
               <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
                 <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
             </button>
-            <div id="deploy-menu" class="popover-menu" role="menu" hidden>
-              <button type="button" id="btn-deploy-deck" class="menu-item" role="menuitem" disabled>
-                <span class="menu-item-main">Pinea Deck 副屏</span>
-                <span class="menu-item-sub">部署并启动</span>
-              </button>
-              <div id="external-projects-bar" class="menu-group-ext" hidden></div>
+            <div id="deploy-menu" class="popover-menu popover-plugins" role="menu" hidden>
+              <div id="plugins-menu-list" class="plugins-menu-list"></div>
             </div>
           </div>
 
@@ -660,7 +655,7 @@
         <div class="pairing-qr-frame">
           <canvas id="pairing-qr-canvas" class="pairing-qr-canvas" width="212" height="212" aria-label="配对二维码"></canvas>
         </div>
-        <p class="pairing-guide">在设备右上角进入「扫码改地址」扫描即可完成连接。</p>
+        <p class="pairing-guide">在板端应用右上角进入设置，点击「扫码修改采集地址」扫描即可完成配对。</p>
       </div>
 
       <div class="endpoint-list">
@@ -702,6 +697,22 @@
         <button type="submit" class="btn btn-secondary" value="close">关闭</button>
       </form>
     </div>
+  </dialog>
+
+  <!-- 声明式插件参数配置弹窗（零前端代码适配任意插件 settings_schema） -->
+  <dialog id="plugin-settings-dialog" class="modal-dialog conn-dialog" aria-labelledby="plugin-settings-title" closedby="any">
+    <form id="plugin-settings-form" class="dialog-card" novalidate>
+      <div class="dialog-header dialog-header-row">
+        <h2 id="plugin-settings-title" class="dialog-title">插件设置</h2>
+        <span id="plugin-settings-version" class="telemetry-col-meta mono-text"></span>
+      </div>
+      <div id="plugin-settings-fields" class="plugin-settings-fields"></div>
+      <div id="plugin-settings-feedback" class="conn-feedback" hidden role="status"></div>
+      <div class="dialog-actions">
+        <button type="button" id="btn-plugin-settings-cancel" class="btn btn-ghost">取消</button>
+        <button type="submit" id="btn-plugin-settings-save" class="btn btn-primary">保存配置</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- 原生快捷键速查弹窗 -->
