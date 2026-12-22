@@ -42,3 +42,7 @@ make run
 
 - [插件开发指南](docs/插件开发指南.md)：开发新原生 MaixApp 插件、使用 `pinea_board` SDK 与挂载外部插件
 - [松果 CAM 硬件与开发基线](docs/松果CAM硬件与开发基线.md)：实机内存/CMM 约束、实心字体、退出与刷盘铁律
+
+## 许可证
+
+[MIT](LICENSE)
