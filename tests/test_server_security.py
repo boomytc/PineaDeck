@@ -143,6 +143,26 @@ class StubBoardManager:
             raise ValueError("不支持的电源操作")
         return {"ok": True, "action": action, "message": "ok"}
 
+    def set_apps_order(self, order: list[str], *, reload_launcher: bool = True) -> dict[str, Any]:
+        if any("!" in item for item in order):
+            raise ValueError("非法应用 ID")
+        return {
+            "ok": True,
+            "order": order,
+            "foreground_app": "launcher",
+            "launcher_reloaded": reload_launcher,
+            "message": "order updated",
+        }
+
+    def reset_apps_order(self, *, reload_launcher: bool = True) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "order": ["app_store", "settings", "pinea_deck"],
+            "foreground_app": "launcher",
+            "launcher_reloaded": reload_launcher,
+            "message": "order reset",
+        }
+
 
 def _build_client(client_host: str, base_url: str = "http://127.0.0.1:8895") -> TestClient:
     app = create_app(
@@ -213,6 +233,8 @@ def test_telemetry_open_to_usb_and_lan_clients() -> None:
         ("GET", "/api/board/apps/pinea_deck/icon"),
         ("POST", "/api/board/apps/pinea_deck/launch"),
         ("POST", "/api/board/apps/stop"),
+        ("POST", "/api/board/apps/order"),
+        ("POST", "/api/board/apps/order/reset"),
         ("POST", "/api/board/deploy/pinea_deck"),
         ("POST", "/api/board/deploy/external/demo"),
         ("DELETE", "/api/board/apps/pinea_deck"),
@@ -298,6 +320,19 @@ def test_board_routes_allow_loopback_and_map_domain_errors() -> None:
     assert client.get("/api/board/apps/bad!/icon", headers=headers).status_code == 400
     assert client.post("/api/board/apps/pinea_deck/launch", headers=headers).status_code == 200
     assert client.post("/api/board/apps/stop", headers=headers).status_code == 200
+    order_resp = client.post(
+        "/api/board/apps/order",
+        json={"order": ["pinea_deck", "app_store"], "reload_launcher": True},
+        headers=headers,
+    )
+    assert order_resp.status_code == 200
+    assert order_resp.json()["order"] == ["pinea_deck", "app_store"]
+    assert order_resp.json()["launcher_reloaded"] is True
+    assert client.post("/api/board/apps/order", json={"order": []}, headers=headers).status_code == 422
+    assert client.post("/api/board/apps/order", json={"order": ["bad!"]}, headers=headers).status_code == 400
+    reset_resp = client.post("/api/board/apps/order/reset", headers=headers)
+    assert reset_resp.status_code == 200
+    assert reset_resp.json()["ok"] is True
     deploy_resp = client.post("/api/board/deploy/pinea_deck", json={"launch": False}, headers=headers)
     assert deploy_resp.status_code == 200
     assert deploy_resp.json()["launched"] is False

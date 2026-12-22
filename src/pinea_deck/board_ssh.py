@@ -55,6 +55,133 @@ def validate_app_id(app_id: str) -> str:
     return cleaned
 
 
+def normalize_app_order(app_ids: Iterable[str]) -> list[str]:
+    """校验并去重保序返回应用 ID 列表。"""
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in app_ids:
+        clean_id = validate_app_id(str(raw))
+        if clean_id in seen:
+            continue
+        seen.add(clean_id)
+        result.append(clean_id)
+    return result
+
+
+def merge_desktop_order(current_order: list[str], preferred_order: list[str]) -> list[str]:
+    """将期望顺序映射到当前板端实际存在的应用集合，未提及的现有应用按原顺序附后。"""
+    current_set = set(current_order)
+    merged: list[str] = []
+    seen: set[str] = set()
+    for app_id in preferred_order:
+        if app_id in current_set and app_id not in seen:
+            seen.add(app_id)
+            merged.append(app_id)
+    for app_id in current_order:
+        if app_id not in seen:
+            seen.add(app_id)
+            merged.append(app_id)
+    return merged
+
+
+def _split_app_info_blocks(raw_text: str) -> tuple[list[str], list[tuple[str, str, list[str]]]]:
+    """按原始文本行无损拆分 app.info，保留 `[basic]` 与各 section 的完整原始格式。"""
+    preamble: list[str] = []
+    blocks: list[tuple[str, list[str]]] = []
+    current_sec: str | None = None
+    current_lines: list[str] = []
+
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]") and len(stripped) > 2:
+            if current_sec is not None:
+                blocks.append((current_sec, current_lines))
+            current_sec = stripped[1:-1].strip()
+            current_lines = [line]
+        elif current_sec is None:
+            preamble.append(line)
+        else:
+            current_lines.append(line)
+
+    if current_sec is not None:
+        blocks.append((current_sec, current_lines))
+
+    parsed_blocks: list[tuple[str, str, list[str]]] = []
+    for sec_name, lines in blocks:
+        app_id = sec_name
+        if sec_name.lower() != "basic":
+            for entry_line in lines[1:]:
+                stripped = entry_line.strip()
+                if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+                    continue
+                if "=" in stripped:
+                    key, val = stripped.split("=", 1)
+                    if key.strip().lower() == "id" and val.strip():
+                        app_id = val.strip()
+                        break
+        parsed_blocks.append((sec_name, app_id, lines))
+
+    return preamble, parsed_blocks
+
+
+def extract_desktop_order(raw_text: str) -> list[str]:
+    """从 `/maixapp/apps/app.info` 原文提取板端桌面严格顺序（跳过 `[basic]`）。"""
+    if not raw_text.strip():
+        return []
+    _, blocks = _split_app_info_blocks(raw_text)
+    order: list[str] = []
+    seen: set[str] = set()
+    for sec_name, app_id, _ in blocks:
+        if sec_name.lower() == "basic" or not app_id or app_id in seen:
+            continue
+        seen.add(app_id)
+        order.append(app_id)
+    return order
+
+
+def reorder_app_info_text(raw_text: str, preferred_order: list[str]) -> tuple[str, list[str]]:
+    """无损重排 `app.info` 的应用 section 顺序，返回 `(新文本, 实际应用顺序)`。"""
+    preamble, blocks = _split_app_info_blocks(raw_text)
+    basic_blocks: list[list[str]] = []
+    app_blocks: dict[str, list[str]] = {}
+    current_order: list[str] = []
+
+    for sec_name, app_id, lines in blocks:
+        if sec_name.lower() == "basic":
+            basic_blocks.append(lines)
+            continue
+        if not app_id or app_id in app_blocks:
+            continue
+        app_blocks[app_id] = lines
+        current_order.append(app_id)
+
+    if not current_order:
+        raise BoardCommandError("板端 app.info 中未找到任何有效应用条目，已拒绝覆写")
+
+    clean_preferred = normalize_app_order(preferred_order)
+    final_order = merge_desktop_order(current_order, clean_preferred)
+
+    out_chunks: list[str] = []
+    preamble_trimmed = "\n".join(preamble).strip("\n")
+    if preamble_trimmed:
+        out_chunks.append(preamble_trimmed)
+    else:
+        out_chunks.append("")
+
+    for lines in basic_blocks:
+        out_chunks.append("\n".join(lines).rstrip("\n"))
+    for app_id in final_order:
+        out_chunks.append("\n".join(app_blocks[app_id]).rstrip("\n"))
+
+    prefix = out_chunks[0]
+    body = "\n\n".join(chunk for chunk in out_chunks[1:] if chunk)
+    if prefix:
+        new_text = f"{prefix}\n\n{body}\n"
+    else:
+        new_text = f"\n{body}\n"
+    return new_text, final_order
+
+
 def validate_icon_relpath(raw_path: str) -> tuple[str, str]:
     """校验并归一化应用目录内图标相对路径，返回 `(clean_rel, icon_type)`。"""
     cleaned = raw_path.strip().replace("\\", "/")
@@ -280,6 +407,7 @@ def parse_app_info(
     except configparser.Error as exc:
         raise BoardCommandError(f"板端 app.info 格式损坏，无法解析: {exc}") from exc
 
+    desktop_index = 0
     for section in parser.sections():
         if section.strip().lower() == "basic":
             continue
@@ -287,6 +415,7 @@ def parse_app_info(
         app_id = (entry.get("id") or section).strip()
         if not app_id:
             continue
+        desktop_index += 1
         name = (entry.get("name") or app_id).strip()
         name_zh = (entry.get("name[zh]") or name).strip()
         version = (entry.get("version") or "").strip()
@@ -322,6 +451,7 @@ def parse_app_info(
                 "author": author,
                 "desc": desc,
                 "group": group,
+                "desktop_index": desktop_index,
                 "running": bool(foreground_app and app_id == foreground_app),
                 "removable": removable,
                 "icon_rel": icon_rel,
@@ -332,7 +462,7 @@ def parse_app_info(
         )
 
     for key in groups:
-        groups[key].sort(key=lambda item: (not item["running"], item["id"].lower()))
+        groups[key].sort(key=lambda item: (not item["running"], item["desktop_index"]))
     return groups
 
 
@@ -407,8 +537,23 @@ def build_deploy_remote_script(apps_dir: str, telemetry_url: str) -> str:
 
 def _build_kill_foreground_python_snippet(*, include_launcher: bool) -> str:
     skip_launcher = "" if include_launcher else ' or (apps + "/launcher/") in line'
+    fallback_block = (
+        "        for pid in alive:\n"
+        "            try:\n"
+        "                os.kill(pid, signal.SIGTERM)\n"
+        "            except OSError:\n"
+        "                pass\n"
+        if include_launcher
+        else "        r = subprocess.run(['systemctl', 'restart', 'launcher'], capture_output=True)\n"
+        "        if r.returncode != 0:\n"
+        "            for pid in alive:\n"
+        "                try:\n"
+        "                    os.kill(pid, signal.SIGTERM)\n"
+        "                except OSError:\n"
+        "                    pass\n"
+    )
     return (
-        "import os, signal, subprocess, sys\n"
+        "import os, signal, subprocess, sys, time\n"
         'apps = sys.argv[1].rstrip("/")\n'
         "skip_pids = {os.getpid(), os.getppid()}\n"
         "try:\n"
@@ -417,6 +562,7 @@ def _build_kill_foreground_python_snippet(*, include_launcher: bool) -> str:
         "except Exception:\n"
         '    out = subprocess.check_output(["ps", "aux"], text=True, errors="ignore")\n'
         "    pid_idx = 1\n"
+        "targets = []\n"
         "for line in out.splitlines():\n"
         "    parts = line.split()\n"
         "    if len(parts) <= pid_idx or not parts[pid_idx].isdigit():\n"
@@ -431,22 +577,41 @@ def _build_kill_foreground_python_snippet(*, include_launcher: bool) -> str:
         f"{skip_launcher}\n"
         "    ):\n"
         "        continue\n"
+        "    targets.append(pid)\n"
+        "for pid in targets:\n"
         "    try:\n"
-        "        os.kill(pid, signal.SIGTERM)\n"
+        "        os.kill(pid, signal.SIGINT)\n"
         "    except OSError:\n"
         "        pass\n"
+        "if targets:\n"
+        "    deadline = time.monotonic() + 1.2\n"
+        "    alive = list(targets)\n"
+        "    while alive and time.monotonic() < deadline:\n"
+        "        next_alive = []\n"
+        "        for pid in alive:\n"
+        "            try:\n"
+        "                os.kill(pid, 0)\n"
+        "                next_alive.append(pid)\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "        alive = next_alive\n"
+        "        if alive:\n"
+        "            time.sleep(0.1)\n"
+        "    if alive:\n"
+        f"{fallback_block}"
     )
 
 
 def build_stop_foreground_script(apps_dir: str, *, target_app_id: str | None = None) -> str:
-    """构造优雅停止当前前台应用的远端命令（严禁终止 launcher_daemon）。"""
+    """构造优雅停止当前前台应用的远端命令（严禁终止 launcher_daemon 或写入无效 launcher 切换条目）。"""
     quoted_apps_dir = shlex.quote(apps_dir)
     if target_app_id is None:
-        # 回到桌面：仅停非 launcher 前台应用
+        # 回到桌面：严禁调用 app.switch_app("launcher")（会写入空路径导致 code 127 报错框）
+        # 先清除残留切换/退出消息，再向非 launcher 前台发送 SIGINT 优雅退出（返回码 0 无弹窗）
         kill_py = shlex.quote(_build_kill_foreground_python_snippet(include_launcher=False))
         return (
             "set -eu; "
-            "python3 -c 'from maix import app; app.switch_app(\"launcher\")' 2>/dev/null || true; "
+            "rm -f /tmp/run_app.txt /maixapp/tmp/app_exit_msg.txt; "
             f"python3 -c {kill_py} {quoted_apps_dir}"
         )
 
@@ -456,6 +621,7 @@ def build_stop_foreground_script(apps_dir: str, *, target_app_id: str | None = N
         "set -eu; "
         f"TARGET_DIR={shlex.quote(f'{apps_dir}/{target_app_id}')}; "
         'if [ ! -d "$TARGET_DIR" ]; then echo "应用不存在: $TARGET_DIR" >&2; exit 2; fi; '
+        "rm -f /maixapp/tmp/app_exit_msg.txt; "
         f"python3 -c 'import sys; from maix import app; app.switch_app(sys.argv[1])' {quoted_target}; "
         f"python3 -c {kill_py} {quoted_apps_dir}"
     )
@@ -536,6 +702,200 @@ def build_icon_tar_script(apps_dir: str) -> str:
     return f"python3 -c {shlex.quote(pack_py)} {shlex.quote(apps_dir)}"
 
 
+def build_reorder_app_info_script(apps_dir: str) -> str:
+    """构造单次往返原子重排板端 `app.info` 并按需无打断重载 launcher 的远端命令。"""
+    reorder_py = (
+        "import json, os, re, signal, subprocess, sys\n"
+        "apps_dir = sys.argv[1].rstrip('/')\n"
+        "req = json.loads(sys.stdin.read() or '{}')\n"
+        "preferred = req.get('order') or []\n"
+        "reload_if_fg = bool(req.get('reload_launcher_if_fg', True))\n"
+        "info_path = os.path.join(apps_dir, 'app.info')\n"
+        "if not os.path.isfile(info_path):\n"
+        "  sys.stderr.write('app.info not found\\n')\n"
+        "  sys.exit(2)\n"
+        "with open(info_path, 'r', encoding='utf-8') as f:\n"
+        "  raw_text = f.read()\n"
+        "preamble, blocks = [], []\n"
+        "cur_sec, cur_lines = None, []\n"
+        "for line in raw_text.splitlines():\n"
+        "  st = line.strip()\n"
+        "  if st.startswith('[') and st.endswith(']') and len(st) > 2:\n"
+        "    if cur_sec is not None: blocks.append((cur_sec, cur_lines))\n"
+        "    cur_sec, cur_lines = st[1:-1].strip(), [line]\n"
+        "  elif cur_sec is None:\n"
+        "    preamble.append(line)\n"
+        "  else:\n"
+        "    cur_lines.append(line)\n"
+        "if cur_sec is not None: blocks.append((cur_sec, cur_lines))\n"
+        "basic_blocks, app_blocks, current_order = [], {}, []\n"
+        "for sec, lines in blocks:\n"
+        "  if sec.lower() == 'basic':\n"
+        "    basic_blocks.append(lines)\n"
+        "    continue\n"
+        "  aid = sec\n"
+        "  for ln in lines[1:]:\n"
+        "    st = ln.strip()\n"
+        "    if not st or st.startswith('#') or st.startswith(';'): continue\n"
+        "    if '=' in st:\n"
+        "      k, v = st.split('=', 1)\n"
+        "      if k.strip().lower() == 'id' and v.strip():\n"
+        "        aid = v.strip()\n"
+        "        break\n"
+        "  if aid and aid not in app_blocks:\n"
+        "    app_blocks[aid] = lines\n"
+        "    current_order.append(aid)\n"
+        "if not current_order:\n"
+        "  sys.stderr.write('empty app.info\\n')\n"
+        "  sys.exit(3)\n"
+        "final_order, seen = [], set()\n"
+        "for aid in preferred:\n"
+        "  if aid in app_blocks and aid not in seen:\n"
+        "    seen.add(aid)\n"
+        "    final_order.append(aid)\n"
+        "for aid in current_order:\n"
+        "  if aid not in seen:\n"
+        "    seen.add(aid)\n"
+        "    final_order.append(aid)\n"
+        "chunks = []\n"
+        "for lines in basic_blocks:\n"
+        "  chunks.append('\\n'.join(lines).rstrip('\\n'))\n"
+        "for aid in final_order:\n"
+        "  chunks.append('\\n'.join(app_blocks[aid]).rstrip('\\n'))\n"
+        "pre = '\\n'.join(preamble).strip('\\n')\n"
+        "body = '\\n\\n'.join(c for c in chunks if c)\n"
+        "new_text = (pre + '\\n\\n' + body + '\\n') if pre else ('\\n' + body + '\\n')\n"
+        "tmp_path = info_path + '.pinea_tmp'\n"
+        "with open(tmp_path, 'w', encoding='utf-8') as f:\n"
+        "  f.write(new_text)\n"
+        "  f.flush()\n"
+        "  os.fsync(f.fileno())\n"
+        "os.replace(tmp_path, info_path)\n"
+        "try:\n"
+        "  os.sync()\n"
+        "except Exception:\n"
+        "  pass\n"
+        "fg_app = ''\n"
+        "launcher_pids = []\n"
+        "pat = re.compile(re.escape(apps_dir) + r'/([A-Za-z0-9_.-]+)/')\n"
+        "try:\n"
+        "  out = subprocess.check_output(['ps', '-eo', 'pid=,args='], text=True, errors='ignore')\n"
+        "except Exception:\n"
+        "  out = ''\n"
+        "skip = {os.getpid(), os.getppid()}\n"
+        "for line in out.splitlines():\n"
+        "  parts = line.strip().split(None, 1)\n"
+        "  if len(parts) < 2 or not parts[0].isdigit(): continue\n"
+        "  pid = int(parts[0])\n"
+        "  if pid in skip: continue\n"
+        "  cmd = parts[1]\n"
+        "  if 'launcher_daemon' in cmd: continue\n"
+        "  m = pat.search(cmd)\n"
+        "  if not m: continue\n"
+        "  aid = m.group(1)\n"
+        "  if aid == 'launcher':\n"
+        "    if (apps_dir + '/launcher/launcher') in cmd:\n"
+        "      launcher_pids.append(pid)\n"
+        "  elif not fg_app:\n"
+        "    fg_app = aid\n"
+        "if not fg_app and launcher_pids:\n"
+        "  fg_app = 'launcher'\n"
+        "reloaded = False\n"
+        "if reload_if_fg and fg_app == 'launcher' and launcher_pids:\n"
+        "  r = subprocess.run(['systemctl', 'restart', 'launcher'], capture_output=True)\n"
+        "  if r.returncode == 0:\n"
+        "    reloaded = True\n"
+        "  else:\n"
+        "    for pid in launcher_pids:\n"
+        "      try:\n"
+        "        os.kill(pid, signal.SIGTERM)\n"
+        "        reloaded = True\n"
+        "      except OSError:\n"
+        "        pass\n"
+        "print(json.dumps({'applied_order': final_order, 'foreground_app': fg_app, 'launcher_reloaded': reloaded}, ensure_ascii=False))\n"
+    )
+    return f"python3 -c {shlex.quote(reorder_py)} {shlex.quote(apps_dir)}"
+
+
+def build_reset_app_info_script(apps_dir: str) -> str:
+    """构造单次往返恢复板端默认 `app.info` 排序并按需无打断重载 launcher 的远端命令。"""
+    reset_py = (
+        "import json, os, re, signal, subprocess, sys\n"
+        "apps_dir = sys.argv[1].rstrip('/')\n"
+        "req = json.loads(sys.stdin.read() or '{}')\n"
+        "reload_if_fg = bool(req.get('reload_launcher_if_fg', True))\n"
+        "gen = os.path.join(apps_dir, 'gen_app_info.py')\n"
+        "if not os.path.isfile(gen):\n"
+        "  sys.stderr.write('gen_app_info.py not found\\n')\n"
+        "  sys.exit(2)\n"
+        "res = subprocess.run([sys.executable, gen, apps_dir], capture_output=True, text=True)\n"
+        "if res.returncode != 0:\n"
+        "  sys.stderr.write((res.stderr or res.stdout or 'gen_app_info failed') + '\\n')\n"
+        "  sys.exit(res.returncode)\n"
+        "try:\n"
+        "  os.sync()\n"
+        "except Exception:\n"
+        "  pass\n"
+        "info_path = os.path.join(apps_dir, 'app.info')\n"
+        "final_order, seen = [], set()\n"
+        "if os.path.isfile(info_path):\n"
+        "  with open(info_path, 'r', encoding='utf-8') as f:\n"
+        "    cur_sec = None\n"
+        "    cur_aid = ''\n"
+        "    for line in f.read().splitlines():\n"
+        "      st = line.strip()\n"
+        "      if st.startswith('[') and st.endswith(']') and len(st) > 2:\n"
+        "        if cur_sec and cur_sec.lower() != 'basic' and cur_aid and cur_aid not in seen:\n"
+        "          seen.add(cur_aid); final_order.append(cur_aid)\n"
+        "        cur_sec = st[1:-1].strip()\n"
+        "        cur_aid = cur_sec\n"
+        "      elif cur_sec and cur_sec.lower() != 'basic' and '=' in st and not st.startswith('#') and not st.startswith(';'):\n"
+        "        k, v = st.split('=', 1)\n"
+        "        if k.strip().lower() == 'id' and v.strip(): cur_aid = v.strip()\n"
+        "    if cur_sec and cur_sec.lower() != 'basic' and cur_aid and cur_aid not in seen:\n"
+        "      seen.add(cur_aid); final_order.append(cur_aid)\n"
+        "fg_app = ''\n"
+        "launcher_pids = []\n"
+        "pat = re.compile(re.escape(apps_dir) + r'/([A-Za-z0-9_.-]+)/')\n"
+        "try:\n"
+        "  out = subprocess.check_output(['ps', '-eo', 'pid=,args='], text=True, errors='ignore')\n"
+        "except Exception:\n"
+        "  out = ''\n"
+        "skip = {os.getpid(), os.getppid()}\n"
+        "for line in out.splitlines():\n"
+        "  parts = line.strip().split(None, 1)\n"
+        "  if len(parts) < 2 or not parts[0].isdigit(): continue\n"
+        "  pid = int(parts[0])\n"
+        "  if pid in skip: continue\n"
+        "  cmd = parts[1]\n"
+        "  if 'launcher_daemon' in cmd: continue\n"
+        "  m = pat.search(cmd)\n"
+        "  if not m: continue\n"
+        "  aid = m.group(1)\n"
+        "  if aid == 'launcher':\n"
+        "    if (apps_dir + '/launcher/launcher') in cmd:\n"
+        "      launcher_pids.append(pid)\n"
+        "  elif not fg_app:\n"
+        "    fg_app = aid\n"
+        "if not fg_app and launcher_pids:\n"
+        "  fg_app = 'launcher'\n"
+        "reloaded = False\n"
+        "if reload_if_fg and fg_app == 'launcher' and launcher_pids:\n"
+        "  r = subprocess.run(['systemctl', 'restart', 'launcher'], capture_output=True)\n"
+        "  if r.returncode == 0:\n"
+        "    reloaded = True\n"
+        "  else:\n"
+        "    for pid in launcher_pids:\n"
+        "      try:\n"
+        "        os.kill(pid, signal.SIGTERM)\n"
+        "        reloaded = True\n"
+        "      except OSError:\n"
+        "        pass\n"
+        "print(json.dumps({'applied_order': final_order, 'foreground_app': fg_app, 'launcher_reloaded': reloaded}, ensure_ascii=False))\n"
+    )
+    return f"python3 -c {shlex.quote(reset_py)} {shlex.quote(apps_dir)}"
+
+
 class BoardSSHManager:
     """基于系统 `ssh` 的板端状态查询、应用管控与部署管理器。"""
 
@@ -545,7 +905,9 @@ class BoardSSHManager:
         self._icon_cache_dir = self._product_root / "storage" / "icon_cache"
         self._icon_files_dir = self._icon_cache_dir / "files"
         self._icon_manifest_path = self._icon_cache_dir / "manifest.json"
+        self._board_order_path = self._product_root / "storage" / "board_order.json"
         self._icon_sync_lock = threading.Lock()
+        self._order_lock = threading.Lock()
         self._icon_index: dict[str, dict[str, str]] = {}
         self._last_active_host: str = ""
 
@@ -708,10 +1070,95 @@ class BoardSSHManager:
             "server_endpoints": endpoints,
         }
 
+    def _load_saved_order(self) -> list[str]:
+        with self._order_lock:
+            if not self._board_order_path.is_file():
+                return []
+            try:
+                raw = json.loads(self._board_order_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return []
+        entries = raw.get("order") if isinstance(raw, dict) else None
+        if not isinstance(entries, list):
+            return []
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in entries:
+            if not isinstance(item, str):
+                continue
+            try:
+                clean_id = validate_app_id(item)
+            except ValueError:
+                continue
+            if clean_id not in seen:
+                seen.add(clean_id)
+                result.append(clean_id)
+        return result
+
+    def _save_saved_order(self, order: list[str]) -> None:
+        clean_order = normalize_app_order(order)
+        with self._order_lock:
+            self._board_order_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self._board_order_path.with_suffix(".json.tmp")
+            tmp_path.write_text(
+                json.dumps({"version": 1, "order": clean_order}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self._board_order_path)
+
+    def _clear_saved_order(self) -> None:
+        with self._order_lock:
+            if self._board_order_path.is_file():
+                try:
+                    self._board_order_path.unlink()
+                except OSError:
+                    pass
+
+    def _prune_saved_order(self, removed_ids: Iterable[str]) -> list[str]:
+        removed_set = set(removed_ids)
+        saved = self._load_saved_order()
+        if not saved:
+            return []
+        filtered = [aid for aid in saved if aid not in removed_set]
+        if filtered != saved:
+            if filtered:
+                self._save_saved_order(filtered)
+            else:
+                self._clear_saved_order()
+        return filtered
+
+    def _reapply_saved_order_if_needed(
+        self,
+        *,
+        host: str | None = None,
+        reload_launcher_if_fg: bool = True,
+    ) -> bool:
+        """若本地存在用户自定义桌面排序，则在 gen_app_info 重建后自动续保。"""
+        saved = self._load_saved_order()
+        if not saved:
+            return False
+        payload = json.dumps(
+            {"order": saved, "reload_launcher_if_fg": reload_launcher_if_fg},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        remote_cmd = build_reorder_app_info_script(self._config.board.apps_dir)
+        active_host, proc = self.run_ssh(remote_cmd, stdin_bytes=payload, timeout_s=20, host=host)
+        self._last_active_host = active_host
+        try:
+            raw_out = proc.stdout.decode("utf-8", errors="replace") if isinstance(proc.stdout, bytes) else str(proc.stdout or "")
+            res = json.loads(raw_out.strip() or "{}")
+            applied = res.get("applied_order")
+            if isinstance(applied, list) and applied:
+                self._save_saved_order(applied)
+        except (json.JSONDecodeError, ValueError, OSError):
+            pass
+        return True
+
     def list_apps(self) -> dict[str, Any]:
-        """解析板端 `/maixapp/apps/app.info` 并按组返回应用列表与外部项目列表。"""
+        """解析板端 `/maixapp/apps/app.info` 并按组返回应用列表、桌面顺序与外部项目列表。"""
         probe_cmd = build_apps_probe_script(self._config.board.apps_dir)
         external_summary = self._external_projects_summary()
+        saved_order = self._load_saved_order()
         try:
             active_host, proc = self.run_ssh(probe_cmd)
         except BoardError as exc:
@@ -721,6 +1168,9 @@ class BoardSSHManager:
                 "foreground_app": "",
                 "error": str(exc),
                 "groups": {"custom": [], "modelbest": [], "sipeed": []},
+                "desktop_order": [],
+                "saved_order": saved_order,
+                "order_drifted": False,
                 "external_projects": external_summary,
             }
 
@@ -728,13 +1178,18 @@ class BoardSSHManager:
         sections = _split_probe_sections(proc.stdout.decode("utf-8", errors="replace"))
         foreground = parse_foreground_app(sections.get("FG", ""))
         icon_stats = parse_icon_stats(sections["ICONSTAT"]) if "ICONSTAT" in sections else None
+        raw_app_info = sections.get("APPINFO", "")
         groups = parse_app_info(
-            sections.get("APPINFO", ""),
+            raw_app_info,
             foreground_app=foreground,
             preinstalled_authors=self._config.board.preinstalled_authors,
             protected_app_ids=self._config.board.protected_app_ids,
             icon_stats=icon_stats,
         )
+        desktop_order = extract_desktop_order(raw_app_info)
+        expected_order = merge_desktop_order(desktop_order, saved_order) if saved_order else []
+        order_drifted = bool(saved_order) and bool(desktop_order) and desktop_order != expected_order
+
         new_index: dict[str, dict[str, str]] = {}
         for group_items in groups.values():
             for item in group_items:
@@ -753,7 +1208,91 @@ class BoardSSHManager:
             "active_host": active_host,
             "foreground_app": foreground,
             "groups": groups,
+            "desktop_order": desktop_order,
+            "saved_order": saved_order,
+            "order_drifted": order_drifted,
             "external_projects": external_summary,
+        }
+
+    def set_apps_order(self, order: list[str], *, reload_launcher: bool = True) -> dict[str, Any]:
+        """原子重排板端 `/maixapp/apps/app.info` 图标顺序，并持久化到本地续保记忆。"""
+        if not order:
+            raise ValueError("应用顺序列表不能为空")
+        clean_order = normalize_app_order(order)
+        if not clean_order:
+            raise ValueError("应用顺序列表不能为空")
+
+        payload = json.dumps(
+            {"order": clean_order, "reload_launcher_if_fg": reload_launcher},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        remote_cmd = build_reorder_app_info_script(self._config.board.apps_dir)
+        active_host, proc = self.run_ssh(remote_cmd, stdin_bytes=payload, timeout_s=20)
+        self._last_active_host = active_host
+
+        raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
+        try:
+            result = json.loads(raw_out) if raw_out else {}
+        except json.JSONDecodeError as exc:
+            raise BoardCommandError(f"板端重排返回非法 JSON: {raw_out[:200]}") from exc
+
+        applied_raw = result.get("applied_order")
+        if not isinstance(applied_raw, list) or not applied_raw:
+            raise BoardCommandError("板端未返回有效的应用顺序结果")
+        applied_order = normalize_app_order(applied_raw)
+        self._save_saved_order(applied_order)
+
+        foreground_app = str(result.get("foreground_app") or "")
+        reloaded = bool(result.get("launcher_reloaded"))
+        if reloaded:
+            msg = f"已同步板端桌面顺序（共 {len(applied_order)} 项）并自动重载桌面，约 1–2 秒生效"
+        elif foreground_app and foreground_app != "launcher":
+            msg = f"已同步板端桌面顺序（共 {len(applied_order)} 项）；当前正运行 {foreground_app}，退回桌面时自动生效"
+        else:
+            msg = f"已同步板端桌面顺序（共 {len(applied_order)} 项）"
+
+        return {
+            "ok": True,
+            "active_host": active_host,
+            "order": applied_order,
+            "foreground_app": foreground_app,
+            "launcher_reloaded": reloaded,
+            "message": msg,
+        }
+
+    def reset_apps_order(self, *, reload_launcher: bool = True) -> dict[str, Any]:
+        """调用板端 `gen_app_info.py` 恢复系统默认顺序并清除本地自定义记忆。"""
+        payload = json.dumps({"reload_launcher_if_fg": reload_launcher}, ensure_ascii=False).encode("utf-8")
+        remote_cmd = build_reset_app_info_script(self._config.board.apps_dir)
+        active_host, proc = self.run_ssh(remote_cmd, stdin_bytes=payload, timeout_s=20)
+        self._last_active_host = active_host
+
+        raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
+        try:
+            result = json.loads(raw_out) if raw_out else {}
+        except json.JSONDecodeError as exc:
+            raise BoardCommandError(f"板端恢复默认顺序返回非法 JSON: {raw_out[:200]}") from exc
+
+        applied_raw = result.get("applied_order")
+        applied_order = normalize_app_order(applied_raw) if isinstance(applied_raw, list) else []
+        self._clear_saved_order()
+
+        foreground_app = str(result.get("foreground_app") or "")
+        reloaded = bool(result.get("launcher_reloaded"))
+        if reloaded:
+            msg = "已恢复板端默认图标顺序并自动重载桌面"
+        elif foreground_app and foreground_app != "launcher":
+            msg = f"已恢复板端默认图标顺序；当前正运行 {foreground_app}，退回桌面时自动生效"
+        else:
+            msg = "已恢复板端默认图标顺序"
+
+        return {
+            "ok": True,
+            "active_host": active_host,
+            "order": applied_order,
+            "foreground_app": foreground_app,
+            "launcher_reloaded": reloaded,
+            "message": msg,
         }
 
     def _load_icon_manifest(self) -> dict[str, dict[str, str]]:
@@ -987,6 +1526,10 @@ class BoardSSHManager:
         remote_cmd = build_deploy_remote_script(self._config.board.apps_dir, telemetry_url)
         self.run_ssh(remote_cmd, stdin_bytes=archive_bytes, timeout_s=60, host=active_host)
         self._invalidate_cached_icons(["pinea_deck"], remove_files=False)
+        order_preserved = self._reapply_saved_order_if_needed(
+            host=active_host,
+            reload_launcher_if_fg=not launch,
+        )
 
         launched = False
         if launch:
@@ -999,6 +1542,7 @@ class BoardSSHManager:
             "app_id": "pinea_deck",
             "telemetry_url": telemetry_url,
             "launched": launched,
+            "order_preserved": order_preserved,
             "message": (
                 f"已部署 pinea_deck 至 {active_host}"
                 + (" 并已自动拉起" if launched else "")
@@ -1058,6 +1602,8 @@ class BoardSSHManager:
         )
         self.run_ssh(remote_cmd, host=active_host)
         self._invalidate_cached_icons([clean_id], remove_files=True)
+        self._prune_saved_order([clean_id])
+        self._reapply_saved_order_if_needed(host=active_host, reload_launcher_if_fg=True)
         return {
             "ok": True,
             "app_id": clean_id,
@@ -1104,6 +1650,8 @@ class BoardSSHManager:
         )
         self.run_ssh(remote_cmd, host=active_host)
         self._invalidate_cached_icons(removable_ids, remove_files=True)
+        self._prune_saved_order(removable_ids)
+        self._reapply_saved_order_if_needed(host=active_host, reload_launcher_if_fg=True)
         return {
             "ok": True,
             "removed": removable_ids,
@@ -1143,6 +1691,10 @@ class BoardSSHManager:
             )
 
         self._invalidate_cached_icons([project_id], remove_files=False)
+        try:
+            self._reapply_saved_order_if_needed(reload_launcher_if_fg=True)
+        except BoardError:
+            pass
         return {
             "ok": True,
             "project_id": project_id,

@@ -190,9 +190,21 @@ def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
         "tab-custom",
         "tab-modelbest",
         "tab-sipeed",
+        "tab-desktop",
+        "desktop-dirty-dot",
         "panel-custom",
         "panel-modelbest",
         "panel-sipeed",
+        "panel-desktop",
+        "desktop-drift-banner",
+        "btn-desktop-reapply",
+        "desktop-order-toolbar",
+        "desktop-order-status",
+        "btn-desktop-pin-custom",
+        "btn-desktop-discard",
+        "btn-desktop-reset",
+        "btn-desktop-save",
+        "grid-desktop",
         "app-search-input",
         "btn-search-clear",
         "log-drawer",
@@ -225,6 +237,7 @@ def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
     assert re.search(r'id="tab-custom"[^>]*aria-selected="true"', html)
     assert re.search(r'id="panel-modelbest"[^>]*hidden', html)
     assert re.search(r'id="panel-sipeed"[^>]*hidden', html)
+    assert re.search(r'id="panel-desktop"[^>]*hidden', html)
     assert re.search(r'id="mirror-panel-body"[^>]*hidden', html)
 
     # 禁止外部 CDN 资源链接（独立离线可用）
@@ -259,6 +272,8 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
         "/api/board/status",
         "/api/board/apps",
         "/api/board/apps/stop",
+        "/api/board/apps/order",
+        "/api/board/apps/order/reset",
         "/api/board/deploy/pinea_deck",
         "/api/board/deploy/external/",
         "/api/board/cleanup",
@@ -299,6 +314,8 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
         "is-mirror-zoomed",
         "is-armed",
         "is-holding",
+        "desktop-fold-divider",
+        "desktop_index",
     ):
         assert marker in js, f"app.js 缺少交互升级关键标识: {marker}"
 

@@ -18,6 +18,8 @@
   const REBOOT_PROBE_DURATION_MS = 45000;
   const MAX_LOG_ENTRIES = 30;
   const GROUPS = ["custom", "modelbest", "sipeed"];
+  const ALL_TABS = ["custom", "modelbest", "sipeed", "desktop"];
+  const DESKTOP_FIRST_SCREEN_COUNT = 6;
   const STORAGE_KEY_AUTO_OPEN = "pinea_deck.mirror_auto_open";
   const STORAGE_KEY_PRESET = "pinea_deck.mirror_preset";
 
@@ -91,6 +93,14 @@
       observer: null,
       fgKey: "",
       fgAnim: null,
+    },
+    desktop: {
+      boardOrder: [],
+      draftOrder: [],
+      savedOrder: [],
+      orderDrifted: false,
+      dirty: false,
+      dragAppId: "",
     },
   };
 
@@ -219,17 +229,31 @@
       "tab-custom",
       "tab-modelbest",
       "tab-sipeed",
+      "tab-desktop",
+      "desktop-dirty-dot",
       "app-search-input",
       "btn-search-clear",
       "count-custom",
       "count-modelbest",
       "count-sipeed",
+      "count-desktop",
       "panel-custom",
       "panel-modelbest",
       "panel-sipeed",
+      "panel-desktop",
+      "desktop-drift-banner",
+      "desktop-drift-text",
+      "btn-desktop-reapply",
+      "desktop-order-toolbar",
+      "desktop-order-status",
+      "btn-desktop-pin-custom",
+      "btn-desktop-discard",
+      "btn-desktop-reset",
+      "btn-desktop-save",
       "grid-custom",
       "grid-modelbest",
       "grid-sipeed",
+      "grid-desktop",
       "log-latest-dot",
       "log-latest",
       "log-latest-text",
@@ -1660,8 +1684,469 @@
     return fields.some((f) => f && String(f).toLowerCase().includes(needle));
   }
 
+  function getAllAppsMap(payload = state.boardApps) {
+    const map = new Map();
+    const groups = (payload && payload.groups) || {};
+    for (const key of GROUPS) {
+      const list = Array.isArray(groups[key]) ? groups[key] : [];
+      for (const item of list) {
+        if (item && item.id) {
+          map.set(item.id, item);
+        }
+      }
+    }
+    return map;
+  }
+
+  function deriveBoardDesktopOrder(payload) {
+    const appMap = getAllAppsMap(payload);
+    const rawOrder = Array.isArray(payload && payload.desktop_order) ? payload.desktop_order : [];
+    const seen = new Set();
+    const order = [];
+    for (const aid of rawOrder) {
+      if (appMap.has(aid) && !seen.has(aid)) {
+        seen.add(aid);
+        order.push(aid);
+      }
+    }
+    const leftovers = [];
+    for (const [aid, app] of appMap.entries()) {
+      if (!seen.has(aid)) {
+        leftovers.push(app);
+      }
+    }
+    leftovers.sort((a, b) => {
+      const ia = toFiniteNumber(a.desktop_index);
+      const ib = toFiniteNumber(b.desktop_index);
+      if (ia !== null && ib !== null && ia !== ib) return ia - ib;
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+    for (const app of leftovers) {
+      order.push(app.id);
+    }
+    return order;
+  }
+
+  function arraysEqual(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function countMovedItems(boardOrder, draftOrder) {
+    const boardIdx = new Map();
+    boardOrder.forEach((id, idx) => boardIdx.set(id, idx));
+    let moved = 0;
+    draftOrder.forEach((id, idx) => {
+      if (boardIdx.get(id) !== idx) moved += 1;
+    });
+    return moved;
+  }
+
+  function syncDesktopOrderState(payload) {
+    const online = Boolean(payload && payload.online);
+    const nextBoardOrder = online ? deriveBoardDesktopOrder(payload) : [];
+    state.desktop.boardOrder = nextBoardOrder;
+    state.desktop.savedOrder = Array.isArray(payload && payload.saved_order)
+      ? payload.saved_order.filter((id) => typeof id === "string" && id.trim())
+      : [];
+    state.desktop.orderDrifted = Boolean(online && payload && payload.order_drifted);
+
+    if (!online) {
+      state.desktop.draftOrder = [];
+      state.desktop.dirty = false;
+      return;
+    }
+
+    if (!state.desktop.dirty || state.desktop.draftOrder.length === 0) {
+      state.desktop.draftOrder = [...nextBoardOrder];
+      state.desktop.dirty = false;
+      return;
+    }
+
+    // 编辑草稿期间被后台轮询刷新时，仅做增删对齐，绝不冲掉未保存拖拽顺序
+    const currentSet = new Set(nextBoardOrder);
+    const reconciled = [];
+    const seen = new Set();
+    for (const id of state.desktop.draftOrder) {
+      if (currentSet.has(id) && !seen.has(id)) {
+        seen.add(id);
+        reconciled.push(id);
+      }
+    }
+    for (const id of nextBoardOrder) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        reconciled.push(id);
+      }
+    }
+    state.desktop.draftOrder = reconciled;
+    state.desktop.dirty = !arraysEqual(reconciled, nextBoardOrder);
+  }
+
+  function setDesktopDraftOrder(nextOrder) {
+    state.desktop.draftOrder = [...nextOrder];
+    state.desktop.dirty = !arraysEqual(state.desktop.draftOrder, state.desktop.boardOrder);
+    renderDesktopOrderPanel(state.boardApps);
+    updateActionAvailability();
+  }
+
+  function moveDesktopAppToIndex(appId, targetIdx) {
+    const list = [...state.desktop.draftOrder];
+    const fromIdx = list.indexOf(appId);
+    if (fromIdx === -1) return;
+    const bounded = Math.max(0, Math.min(list.length - 1, targetIdx));
+    if (bounded === fromIdx) return;
+    const [item] = list.splice(fromIdx, 1);
+    list.splice(bounded, 0, item);
+    setDesktopDraftOrder(list);
+  }
+
+  function moveDesktopAppRelative(sourceId, targetId, placeAfter) {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    const list = [...state.desktop.draftOrder];
+    const fromIdx = list.indexOf(sourceId);
+    if (fromIdx === -1) return;
+    list.splice(fromIdx, 1);
+    const targetIdx = list.indexOf(targetId);
+    if (targetIdx === -1) return;
+    const insertIdx = placeAfter ? targetIdx + 1 : targetIdx;
+    list.splice(insertIdx, 0, sourceId);
+    setDesktopDraftOrder(list);
+  }
+
+  function pinCustomAppsToFront() {
+    if (!state.boardOnline || state.busyAction) return;
+    const appMap = getAllAppsMap();
+    const customIds = [];
+    const others = [];
+    for (const id of state.desktop.draftOrder) {
+      const app = appMap.get(id);
+      if (app && app.group === "custom") {
+        customIds.push(id);
+      } else {
+        others.push(id);
+      }
+    }
+    if (customIds.length === 0) {
+      notify("info", "当前没有可置顶的自建应用", { log: false, durationMs: 2600 });
+      return;
+    }
+    const nextOrder = [...customIds, ...others];
+    if (arraysEqual(nextOrder, state.desktop.draftOrder)) {
+      notify("info", "自建应用已处于板端桌面最前面", { log: false, durationMs: 2400 });
+      return;
+    }
+    setDesktopDraftOrder(nextOrder);
+    notify("info", `已将 ${customIds.length} 个自建应用调整至首屏最前（点击「应用到板端」生效）`, {
+      log: false,
+      durationMs: 3200,
+    });
+  }
+
+  function discardDesktopDraft() {
+    if (!state.desktop.dirty) return;
+    state.desktop.draftOrder = [...state.desktop.boardOrder];
+    state.desktop.dirty = false;
+    renderDesktopOrderPanel(state.boardApps);
+    updateActionAvailability();
+    notify("info", "已放弃未保存的桌面顺序草稿", { log: false, durationMs: 2200 });
+  }
+
+  function clearDesktopDropIndicators() {
+    const grid = els["grid-desktop"];
+    if (!grid) return;
+    for (const tile of grid.querySelectorAll(".desktop-tile")) {
+      tile.classList.remove("is-drop-before", "is-drop-after", "is-dragging");
+    }
+  }
+
+  function renderDesktopOrderPanel(payload) {
+    const grid = els["grid-desktop"];
+    if (!grid) return;
+
+    destroyGridLotties(grid);
+
+    const online = Boolean(payload && payload.online);
+    const isSearching = Boolean(state.searchQuery);
+    const appMap = getAllAppsMap(payload);
+    const orderedIds = state.desktop.draftOrder;
+    const filteredIds = isSearching
+      ? orderedIds.filter((id) => {
+        const app = appMap.get(id);
+        return app ? matchesSearch(app, state.searchQuery) : false;
+      })
+      : orderedIds;
+
+    if (els["count-desktop"]) {
+      els["count-desktop"].textContent = String(filteredIds.length);
+    }
+    if (els["tab-desktop"]) {
+      if (isSearching) {
+        els["tab-desktop"].title = `匹配 ${filteredIds.length} / 共 ${orderedIds.length}`;
+        els["tab-desktop"].classList.toggle("is-dimmed", filteredIds.length === 0);
+      } else {
+        els["tab-desktop"].removeAttribute("title");
+        els["tab-desktop"].classList.remove("is-dimmed");
+      }
+    }
+    if (els["desktop-dirty-dot"]) {
+      els["desktop-dirty-dot"].hidden = !state.desktop.dirty;
+    }
+
+    if (els["desktop-drift-banner"]) {
+      const showDrift = online && state.desktop.orderDrifted && !state.desktop.dirty;
+      els["desktop-drift-banner"].hidden = !showDrift;
+    }
+
+    const toolbar = els["desktop-order-toolbar"];
+    if (toolbar) {
+      toolbar.classList.toggle("is-dirty", state.desktop.dirty);
+    }
+    if (els["desktop-order-status"]) {
+      if (!online) {
+        els["desktop-order-status"].textContent = "板端离线，恢复连接后可调整板端桌面图标顺序。";
+      } else if (isSearching) {
+        els["desktop-order-status"].textContent = "搜索过滤中已锁定拖拽排序，清空搜索后可自由调整顺序。";
+      } else if (state.desktop.dirty) {
+        const movedCount = countMovedItems(state.desktop.boardOrder, state.desktop.draftOrder);
+        els["desktop-order-status"].textContent =
+          `已调整 ${movedCount} 项位置（草稿未同步）· 点击「应用到板端」立即写入`;
+      } else {
+        els["desktop-order-status"].textContent =
+          "拖拽图标或使用下方快捷按钮编排顺序 · 前 6 格对应板端 2.4″ 首屏（3×2）";
+      }
+    }
+
+    if (!online) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "板端当前离线，待恢复连接后即可编排板端桌面图标顺序。";
+      grid.replaceChildren(empty);
+      return;
+    }
+
+    if (filteredIds.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = isSearching
+        ? `板端桌面中没有匹配「${state.searchQuery}」的应用。`
+        : "暂未读取到板端桌面应用列表。";
+      grid.replaceChildren(empty);
+      return;
+    }
+
+    const boardPosMap = new Map();
+    state.desktop.boardOrder.forEach((id, idx) => boardPosMap.set(id, idx + 1));
+    const fgId = (payload && payload.foreground_app) || "";
+    const canReorder = online && !isSearching && !state.busyAction;
+    const frag = document.createDocumentFragment();
+
+    const groupLabelMap = {
+      custom: "自建",
+      modelbest: "面壁",
+      sipeed: "Sipeed",
+    };
+
+    filteredIds.forEach((appId, visibleIdx) => {
+      const app = appMap.get(appId);
+      if (!app) return;
+
+      const draftRank = state.desktop.draftOrder.indexOf(appId) + 1;
+      const origRank = boardPosMap.get(appId) || draftRank;
+      const isMoved = state.desktop.dirty && draftRank !== origRank;
+      const isFirstScreen = draftRank <= DESKTOP_FIRST_SCREEN_COUNT;
+      const isRunning = Boolean(app.running) || (fgId && app.id === fgId);
+
+      // 非搜索态在第 6 格与第 7 格之间绘制板端首屏分界线（3 列 × 2 行）
+      if (!isSearching && visibleIdx === DESKTOP_FIRST_SCREEN_COUNT) {
+        const divider = document.createElement("div");
+        divider.className = "desktop-fold-divider";
+        divider.setAttribute("role", "separator");
+        divider.textContent = "以上 6 格为板端 2.4″ 首屏可见区（3×2）· 以下需向下滑动";
+        frag.append(divider);
+      }
+
+      const tile = document.createElement("article");
+      const tileClasses = ["desktop-tile"];
+      if (isFirstScreen) tileClasses.push("is-first-screen");
+      if (isRunning) tileClasses.push("is-running");
+      if (isMoved) tileClasses.push("is-moved");
+      tile.className = tileClasses.join(" ");
+      tile.dataset.appId = appId;
+      tile.draggable = canReorder;
+
+      // 顶行：序号 + 移动差值 + 分组标签 + 运行绿点
+      const topRow = document.createElement("div");
+      topRow.className = "desktop-tile-top";
+
+      const rankEl = document.createElement("span");
+      rankEl.className = "desktop-tile-rank";
+      rankEl.textContent = `#${draftRank}`;
+      if (isMoved) {
+        const deltaEl = document.createElement("span");
+        deltaEl.className = "desktop-rank-delta";
+        deltaEl.textContent = `← #${origRank}`;
+        rankEl.append(deltaEl);
+      }
+      topRow.append(rankEl);
+
+      const badges = document.createElement("div");
+      badges.className = "desktop-tile-badges";
+
+      if (isRunning) {
+        const runDot = document.createElement("span");
+        runDot.className = "status-dot dot-ok";
+        runDot.title = "当前前台运行中";
+        runDot.setAttribute("aria-label", "当前前台运行中");
+        badges.append(runDot);
+      }
+
+      const groupTag = document.createElement("span");
+      const groupKey = String(app.group || "sipeed");
+      groupTag.className = `desktop-group-tag tag-${groupKey}`;
+      groupTag.textContent = groupLabelMap[groupKey] || groupKey;
+      badges.append(groupTag);
+
+      topRow.append(badges);
+
+      // 主体：真实图标 + 名称 + ID
+      const bodyRow = document.createElement("div");
+      bodyRow.className = "desktop-tile-body";
+
+      const iconSlot = createAppIconSlot(app, tile, grid);
+
+      const metaCol = document.createElement("div");
+      metaCol.className = "desktop-tile-meta";
+
+      const titleEl = document.createElement("h3");
+      titleEl.className = "desktop-tile-title";
+      const displayName = app.name_zh || app.name || app.id;
+      titleEl.textContent = displayName;
+      titleEl.title = displayName;
+
+      const idEl = document.createElement("span");
+      idEl.className = "desktop-tile-id";
+      idEl.textContent = appId;
+      idEl.title = appId;
+
+      metaCol.append(titleEl, idEl);
+      bodyRow.append(iconSlot, metaCol);
+
+      // 底部快捷操控条（置顶 / 前移 / 后移 / 启动）
+      const actionsRow = document.createElement("div");
+      actionsRow.className = "desktop-tile-actions";
+
+      const moveGroup = document.createElement("div");
+      moveGroup.className = "desktop-move-group";
+
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = "btn btn-xs btn-ghost desktop-move-btn";
+      pinBtn.textContent = "置顶";
+      pinBtn.title = "移至板端桌面第 1 位";
+      pinBtn.dataset.desktopAction = "pin";
+      pinBtn.disabled = !canReorder || draftRank === 1;
+      pinBtn.addEventListener("click", () => moveDesktopAppToIndex(appId, 0));
+
+      const prevBtn = document.createElement("button");
+      prevBtn.type = "button";
+      prevBtn.className = "btn btn-xs btn-ghost desktop-move-btn";
+      prevBtn.textContent = "←";
+      prevBtn.title = "向前移动 1 位";
+      prevBtn.setAttribute("aria-label", `将 ${displayName} 向前移动 1 位`);
+      prevBtn.dataset.desktopAction = "prev";
+      prevBtn.disabled = !canReorder || draftRank === 1;
+      prevBtn.addEventListener("click", () => moveDesktopAppToIndex(appId, draftRank - 2));
+
+      const nextBtn = document.createElement("button");
+      nextBtn.type = "button";
+      nextBtn.className = "btn btn-xs btn-ghost desktop-move-btn";
+      nextBtn.textContent = "→";
+      nextBtn.title = "向后移动 1 位";
+      nextBtn.setAttribute("aria-label", `将 ${displayName} 向后移动 1 位`);
+      nextBtn.dataset.desktopAction = "next";
+      nextBtn.disabled = !canReorder || draftRank === state.desktop.draftOrder.length;
+      nextBtn.addEventListener("click", () => moveDesktopAppToIndex(appId, draftRank));
+
+      moveGroup.append(pinBtn, prevBtn, nextBtn);
+
+      const launchBtn = document.createElement("button");
+      launchBtn.type = "button";
+      launchBtn.className = "btn btn-xs btn-secondary";
+      launchBtn.textContent = isRunning ? "重拉" : "启动";
+      launchBtn.title = isRunning ? `重新拉起 ${displayName}` : `启动 ${displayName}`;
+      launchBtn.dataset.desktopAction = "launch";
+      launchBtn.disabled = state.busyAction || !state.boardOnline;
+      launchBtn.addEventListener("click", () => handleLaunchApp(app, launchBtn));
+
+      actionsRow.append(moveGroup, launchBtn);
+
+      if (canReorder) {
+        tile.addEventListener("dragstart", (event) => {
+          state.desktop.dragAppId = appId;
+          tile.classList.add("is-dragging");
+          if (event.dataTransfer) {
+            event.dataTransfer.effectAllowed = "move";
+            try {
+              event.dataTransfer.setData("text/plain", appId);
+            } catch {
+              // 忽略受限环境
+            }
+          }
+        });
+
+        tile.addEventListener("dragover", (event) => {
+          const sourceId = state.desktop.dragAppId;
+          if (!sourceId || sourceId === appId) return;
+          event.preventDefault();
+          if (event.dataTransfer) {
+            event.dataTransfer.dropEffect = "move";
+          }
+          const rect = tile.getBoundingClientRect();
+          const placeAfter = event.clientX - rect.left > rect.width / 2;
+          tile.classList.toggle("is-drop-before", !placeAfter);
+          tile.classList.toggle("is-drop-after", placeAfter);
+        });
+
+        tile.addEventListener("dragleave", (event) => {
+          if (event.relatedTarget && tile.contains(event.relatedTarget)) return;
+          tile.classList.remove("is-drop-before", "is-drop-after");
+        });
+
+        tile.addEventListener("drop", (event) => {
+          event.preventDefault();
+          const sourceId =
+            state.desktop.dragAppId
+            || (event.dataTransfer && event.dataTransfer.getData("text/plain"))
+            || "";
+          const rect = tile.getBoundingClientRect();
+          const placeAfter = event.clientX - rect.left > rect.width / 2;
+          state.desktop.dragAppId = "";
+          clearDesktopDropIndicators();
+          if (sourceId && sourceId !== appId) {
+            moveDesktopAppRelative(sourceId, appId, placeAfter);
+          }
+        });
+
+        tile.addEventListener("dragend", () => {
+          state.desktop.dragAppId = "";
+          clearDesktopDropIndicators();
+        });
+      }
+
+      tile.append(topRow, bodyRow, actionsRow);
+      frag.append(tile);
+    });
+
+    grid.replaceChildren(frag);
+  }
+
   function renderBoardApps(data) {
     state.boardApps = data;
+    syncDesktopOrderState(data);
     const groups = (data && data.groups) || {};
     const lists = {
       custom: Array.isArray(groups.custom) ? groups.custom : [],
@@ -1691,8 +2176,8 @@
       }
     }
 
-    // 跨组搜索自动跳转：当前组 0 命中且其他组有命中时，自动切换到首个命中组
-    if (isSearching && filteredMap[state.activeGroup].length === 0) {
+    // 跨组搜索自动跳转：仅在三分组下当前组 0 命中且其他组有命中时，自动切换到首个命中组
+    if (isSearching && GROUPS.includes(state.activeGroup) && filteredMap[state.activeGroup].length === 0) {
       const firstHit = GROUPS.find((key) => filteredMap[key].length > 0);
       if (firstHit) {
         selectGroup(firstHit);
@@ -1720,6 +2205,7 @@
     for (const key of GROUPS) {
       renderAppGroup(key, filteredMap[key], data);
     }
+    renderDesktopOrderPanel(data);
 
     const currentFg =
       (state.boardStatus && state.boardStatus.health && state.boardStatus.health.foreground_app) ||
@@ -1847,6 +2333,21 @@
 
       const metaRow = document.createElement("div");
       metaRow.className = "app-meta-row";
+
+      const desktopIdx = toFiniteNumber(app.desktop_index);
+      if (desktopIdx !== null && desktopIdx > 0) {
+        const rankBadge = document.createElement("span");
+        rankBadge.className =
+          desktopIdx <= DESKTOP_FIRST_SCREEN_COUNT
+            ? "desktop-rank-badge is-first-screen"
+            : "desktop-rank-badge";
+        rankBadge.textContent = `#${desktopIdx}`;
+        rankBadge.title =
+          desktopIdx <= DESKTOP_FIRST_SCREEN_COUNT
+            ? `板端桌面第 ${desktopIdx} 位（首屏可见）`
+            : `板端桌面第 ${desktopIdx} 位`;
+        metaRow.append(rankBadge);
+      }
 
       const idCode = document.createElement("code");
       idCode.className = "app-id-code";
@@ -2001,6 +2502,44 @@
 
     for (const btn of document.querySelectorAll(".app-card button[data-action]")) {
       btn.disabled = busy || !online;
+    }
+
+    const hasDesktopApps = state.desktop.draftOrder.length > 0;
+    const isSearching = Boolean(state.searchQuery);
+    const canReorder = online && !busy && !isSearching && hasDesktopApps;
+    if (els["btn-desktop-pin-custom"]) {
+      els["btn-desktop-pin-custom"].disabled = !canReorder || customApps.length === 0;
+    }
+    if (els["btn-desktop-discard"]) {
+      els["btn-desktop-discard"].disabled = busy || !state.desktop.dirty;
+    }
+    if (els["btn-desktop-reset"]) {
+      els["btn-desktop-reset"].disabled = busy || !online || !hasDesktopApps;
+    }
+    if (els["btn-desktop-save"]) {
+      els["btn-desktop-save"].disabled = busy || !online || !state.desktop.dirty || !hasDesktopApps;
+    }
+    if (els["btn-desktop-reapply"]) {
+      els["btn-desktop-reapply"].disabled = busy || !online || state.desktop.savedOrder.length === 0;
+    }
+    for (const btn of document.querySelectorAll(".desktop-tile button[data-desktop-action]")) {
+      const act = btn.dataset.desktopAction;
+      if (act === "launch") {
+        btn.disabled = busy || !online;
+        continue;
+      }
+      if (!canReorder) {
+        btn.disabled = true;
+        continue;
+      }
+      const tile = btn.closest(".desktop-tile");
+      const aid = tile ? tile.dataset.appId : "";
+      const idx = state.desktop.draftOrder.indexOf(aid);
+      if (act === "pin" || act === "prev") {
+        btn.disabled = idx <= 0;
+      } else if (act === "next") {
+        btn.disabled = idx < 0 || idx >= state.desktop.draftOrder.length - 1;
+      }
     }
   }
 
@@ -2333,6 +2872,73 @@
     );
   }
 
+  async function handleSaveDesktopOrder(triggerBtn = null, overrideOrder = null) {
+    const targetOrder = Array.isArray(overrideOrder) && overrideOrder.length > 0
+      ? overrideOrder
+      : state.desktop.draftOrder;
+    if (!targetOrder || targetOrder.length === 0) return;
+
+    const btn = triggerBtn || els["btn-desktop-save"];
+    const label = overrideOrder ? "恢复已保存的板端桌面顺序" : "同步板端桌面图标顺序";
+    await withBoardAction(
+      label,
+      async () => {
+        const res = await apiRequest("/api/board/apps/order", {
+          method: "POST",
+          body: { order: targetOrder, reload_launcher: true },
+          timeoutMs: 25000,
+        });
+        state.desktop.dirty = false;
+        if (Array.isArray(res.order) && res.order.length > 0) {
+          state.desktop.boardOrder = [...res.order];
+          state.desktop.draftOrder = [...res.order];
+        }
+        notify("ok", res.message || "板端桌面图标顺序已同步");
+        if (res.launcher_reloaded && state.mirror.expanded) {
+          showMirrorSwitchBanner("板端桌面顺序已更新，正在重载桌面…");
+          waitForForegroundConvergence("launcher");
+        }
+        await refreshBoardAll();
+      },
+      { triggerBtn: btn, busyText: "同步中…" },
+    );
+  }
+
+  async function handleResetDesktopOrder(triggerBtn = null) {
+    const confirmed = await requestConfirmation({
+      badge: "恢复默认顺序",
+      badgeTone: "warn",
+      title: "恢复板端默认桌面图标顺序？",
+      message: "将调用板端系统脚本重新生成默认图标顺序，并清除本地保存的自定义排序记忆。",
+      detail: "此操作仅调整图标排列顺序，不会卸载或修改任何应用数据。",
+      confirmLabel: "确认恢复默认",
+      confirmTone: "warn",
+    });
+    if (!confirmed) return;
+
+    const btn = triggerBtn || els["btn-desktop-reset"];
+    await withBoardAction(
+      "恢复板端默认图标顺序",
+      async () => {
+        const res = await apiRequest("/api/board/apps/order/reset", {
+          method: "POST",
+          body: { reload_launcher: true },
+          timeoutMs: 25000,
+        });
+        state.desktop.dirty = false;
+        state.desktop.orderDrifted = false;
+        state.desktop.savedOrder = [];
+        notify("ok", res.message || "已恢复板端默认图标顺序");
+        if (res.launcher_reloaded && state.mirror.expanded) {
+          showMirrorSwitchBanner("正在恢复并重载板端桌面…");
+          waitForForegroundConvergence("launcher");
+        }
+        await refreshBoardAll();
+      },
+      { triggerBtn: btn, busyText: "恢复中…" },
+    );
+  }
+
   /* 轮询与数据同步 */
   async function fetchTelemetryOnce() {
     try {
@@ -2412,7 +3018,7 @@
   /* 分组标签页与跨组搜索 */
   function selectGroup(groupKey, options = {}) {
     const { focusTab = false } = options;
-    if (!GROUPS.includes(groupKey)) return;
+    if (!ALL_TABS.includes(groupKey)) return;
     state.activeGroup = groupKey;
 
     if (els["app-tablist"]) {
@@ -2430,7 +3036,7 @@
       }
     }
 
-    for (const key of GROUPS) {
+    for (const key of ALL_TABS) {
       const panel = els[`panel-${key}`];
       if (panel) {
         panel.hidden = key !== groupKey;
@@ -3644,7 +4250,7 @@
 
     window.addEventListener("beforeunload", () => {
       destroyFgLottie();
-      for (const key of GROUPS) {
+      for (const key of ALL_TABS) {
         destroyGridLotties(els[`grid-${key}`]);
       }
       if (state.mirror.ws) {
@@ -3814,6 +4420,31 @@
     if (els["btn-cleanup-custom"]) {
       els["btn-cleanup-custom"].addEventListener("click", () => {
         void handleCleanupCustom(els["btn-cleanup-custom"]);
+      });
+    }
+    if (els["btn-desktop-pin-custom"]) {
+      els["btn-desktop-pin-custom"].addEventListener("click", () => {
+        pinCustomAppsToFront();
+      });
+    }
+    if (els["btn-desktop-discard"]) {
+      els["btn-desktop-discard"].addEventListener("click", () => {
+        discardDesktopDraft();
+      });
+    }
+    if (els["btn-desktop-reset"]) {
+      els["btn-desktop-reset"].addEventListener("click", () => {
+        void handleResetDesktopOrder(els["btn-desktop-reset"]);
+      });
+    }
+    if (els["btn-desktop-save"]) {
+      els["btn-desktop-save"].addEventListener("click", () => {
+        void handleSaveDesktopOrder(els["btn-desktop-save"]);
+      });
+    }
+    if (els["btn-desktop-reapply"]) {
+      els["btn-desktop-reapply"].addEventListener("click", () => {
+        void handleSaveDesktopOrder(els["btn-desktop-reapply"], state.desktop.savedOrder);
       });
     }
 

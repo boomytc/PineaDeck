@@ -462,6 +462,19 @@
                 <span>Sipeed 预装</span>
                 <span id="count-sipeed" class="tab-count">0</span>
               </button>
+              <button
+                type="button"
+                id="tab-desktop"
+                class="tab-btn tab-btn-desktop"
+                role="tab"
+                data-group="desktop"
+                aria-selected="false"
+                tabindex="-1"
+              >
+                <span>板端桌面</span>
+                <span id="count-desktop" class="tab-count">0</span>
+                <span id="desktop-dirty-dot" class="tab-dirty-dot" hidden aria-hidden="true"></span>
+              </button>
             </div>
 
             <div class="search-field">
@@ -497,6 +510,41 @@
             </div>
             <div id="panel-sipeed" role="tabpanel" aria-labelledby="tab-sipeed" hidden>
               <div id="grid-sipeed" class="app-grid"></div>
+            </div>
+            <div id="panel-desktop" role="tabpanel" aria-labelledby="tab-desktop" hidden>
+              <div id="desktop-drift-banner" class="alert-banner alert-warn desktop-drift-banner" hidden role="status">
+                <div class="alert-body">
+                  <strong class="alert-title">板端桌面顺序已被外部重置</strong>
+                  <span id="desktop-drift-text" class="alert-text">检测到板端当前顺序与本地记忆不一致（可能由 OTA 或系统应用商店重建）。</span>
+                </div>
+                <button type="button" id="btn-desktop-reapply" class="btn btn-sm btn-warn-outline">
+                  恢复我保存的顺序
+                </button>
+              </div>
+
+              <div id="desktop-order-toolbar" class="desktop-order-toolbar" aria-label="板端桌面图标顺序编排工具栏">
+                <div class="desktop-toolbar-info">
+                  <span id="desktop-order-status" class="desktop-order-status">
+                    拖拽图标即可调整板端桌面顺序 · 前 6 格对应 2.4″ 首屏（3×2）
+                  </span>
+                </div>
+                <div class="desktop-toolbar-actions">
+                  <button type="button" id="btn-desktop-pin-custom" class="btn btn-sm btn-secondary" disabled>
+                    自建置顶
+                  </button>
+                  <button type="button" id="btn-desktop-discard" class="btn btn-sm btn-ghost" disabled>
+                    放弃修改
+                  </button>
+                  <button type="button" id="btn-desktop-reset" class="btn btn-sm btn-danger-outline" disabled>
+                    恢复默认
+                  </button>
+                  <button type="button" id="btn-desktop-save" class="btn btn-sm btn-primary" disabled>
+                    应用到板端
+                  </button>
+                </div>
+              </div>
+
+              <div id="grid-desktop" class="desktop-grid" aria-label="松果 CAM 3 列桌面图标排序网格"></div>
             </div>
           </div>
         </section>

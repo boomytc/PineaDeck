@@ -17,9 +17,13 @@ from pinea_deck.board_ssh import (
     build_apps_probe_script,
     build_deploy_remote_script,
     build_icon_tar_script,
+    build_reorder_app_info_script,
+    build_reset_app_info_script,
     build_status_probe_script,
     build_stop_foreground_script,
     create_board_archive,
+    extract_desktop_order,
+    merge_desktop_order,
     parse_app_info,
     parse_busy_lock,
     parse_cmm_output,
@@ -29,6 +33,7 @@ from pinea_deck.board_ssh import (
     parse_free_output,
     parse_icon_stats,
     prioritize_hosts,
+    reorder_app_info_text,
     validate_app_id,
     validate_icon_relpath,
 )
@@ -176,9 +181,12 @@ def test_usb_first_wifi_fallback_and_ssh_cmd_args(monkeypatch: pytest.MonkeyPatc
     assert proc.stdout == b"ok"
 
 
-def test_uninstall_blocks_preinstalled_and_removes_custom(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = AppConfig(board=BoardConfig(hosts=["10.79.64.1"]))
-    manager = BoardSSHManager(cfg)
+def test_uninstall_blocks_preinstalled_and_removes_custom(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = AppConfig(board=BoardConfig(hosts=["10.79.64.1"]), product_root=tmp_path)
+    manager = BoardSSHManager(cfg, product_root=tmp_path)
 
     # 静态保护：直接拦截 launcher，甚至无需访问板端
     with pytest.raises(PermissionError):
@@ -207,9 +215,12 @@ def test_uninstall_blocks_preinstalled_and_removes_custom(monkeypatch: pytest.Mo
     assert any("rm -rf /maixapp/apps/my_demo" in cmd and "gen_app_info.py" in cmd and "os.sync()" in cmd for cmd in executed_cmds)
 
 
-def test_cleanup_all_custom_apps_never_touches_preinstalled(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = AppConfig(board=BoardConfig(hosts=["10.79.64.1"]))
-    manager = BoardSSHManager(cfg)
+def test_cleanup_all_custom_apps_never_touches_preinstalled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = AppConfig(board=BoardConfig(hosts=["10.79.64.1"]), product_root=tmp_path)
+    manager = BoardSSHManager(cfg, product_root=tmp_path)
     executed_cmds: list[str] = []
 
     def fake_run_ssh(remote_cmd: str, **_kwargs: object) -> tuple[str, subprocess.CompletedProcess[bytes]]:
@@ -281,6 +292,7 @@ def test_external_deploy_and_power_action(tmp_path: Path, monkeypatch: pytest.Mo
     proj_dir.mkdir()
     cfg = AppConfig(
         board=BoardConfig(hosts=["10.79.64.1"]),
+        product_root=tmp_path,
         external_projects=[
             ExternalProjectConfig(
                 id="demo_ext",
@@ -376,6 +388,13 @@ def test_remote_inline_python_scripts_compile_and_use_ps_eo(monkeypatch: pytest.
     assert '"ps", "w"' not in stop_script
     assert '"ps", "w"' not in launch_script
     assert "ps w " not in status_script
+
+    # 回桌面回归守卫：严禁调用 switch_app("launcher") 引发 code 127 报错框，必须清理残留文件并优先 SIGINT
+    assert 'switch_app("launcher")' not in stop_script
+    assert "rm -f /tmp/run_app.txt /maixapp/tmp/app_exit_msg.txt" in stop_script
+    assert "signal.SIGINT" in stop_script
+    assert "systemctl" in stop_script
+    assert "signal.SIGINT" in launch_script
 
     # 验证 list_apps 探针同样使用 `ps -eo pid=,args=`
     cfg = AppConfig(board=BoardConfig(hosts=["10.79.64.1"]))
@@ -546,4 +565,168 @@ author = ModelBest
     # 卸载移除缓存文件后不再命中
     manager._invalidate_cached_icons(["pinea_deck"], remove_files=True)
     assert not (tmp_path / "storage" / "icon_cache" / "files" / "pinea_deck.png").exists()
+
+
+def test_desktop_order_parsing_lossless_reorder_and_group_alignment() -> None:
+    assert extract_desktop_order(SAMPLE_APP_INFO) == [
+        "launcher",
+        "camera",
+        "minicpm_chat",
+        "pinea_deck",
+        "my_demo",
+    ]
+
+    # 期望顺序中重复项去重、不存在项忽略、未提及项保持原相对顺序附后
+    merged = merge_desktop_order(
+        ["app_store", "settings", "camera", "pinea_deck"],
+        ["pinea_deck", "unknown_app", "pinea_deck", "settings"],
+    )
+    assert merged == ["pinea_deck", "settings", "app_store", "camera"]
+
+    # 无损重排保留 [basic] 与 name[zh] 等原始行格式，且绝不丢应用
+    new_text, final_order = reorder_app_info_text(SAMPLE_APP_INFO, ["my_demo", "pinea_deck"])
+    assert final_order == ["my_demo", "pinea_deck", "launcher", "camera", "minicpm_chat"]
+    assert "[basic]\nversion = 1" in new_text
+    assert "name[zh] = Pinea Deck 副屏" in new_text
+    assert extract_desktop_order(new_text) == final_order
+
+    # 重排后三分组 Tab 内卡片应携带 desktop_index 且按板端桌面顺序排列（运行中仍凸显置顶）
+    groups = parse_app_info(
+        new_text,
+        foreground_app="pinea_deck",
+        preinstalled_authors=["Sipeed", "ModelBest"],
+        protected_app_ids=["launcher"],
+    )
+    assert [item["id"] for item in groups["custom"]] == ["pinea_deck", "my_demo"]
+    assert groups["custom"][0]["desktop_index"] == 2
+    assert groups["custom"][1]["desktop_index"] == 1
+    assert [item["desktop_index"] for item in groups["sipeed"]] == [3, 4]
+
+    # 无任何有效应用 section 时拒绝覆写
+    with pytest.raises(BoardCommandError):
+        reorder_app_info_text("[basic]\nversion=1\n", ["pinea_deck"])
+
+
+def test_reorder_and_reset_remote_scripts_real_execution(tmp_path: Path) -> None:
+    import json
+    import sys
+
+    apps_dir = tmp_path / "apps"
+    apps_dir.mkdir()
+    info_path = apps_dir / "app.info"
+    info_path.write_text(SAMPLE_APP_INFO, encoding="utf-8")
+
+    # 模拟板端 gen_app_info.py 恢复默认顺序
+    gen_script = apps_dir / "gen_app_info.py"
+    gen_script.write_text(
+        f"from pathlib import Path\n"
+        f"(Path({str(apps_dir)!r}) / 'app.info').write_text({SAMPLE_APP_INFO!r}, encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    reorder_cmd = build_reorder_app_info_script(str(apps_dir))
+    reorder_argv = shlex.split(reorder_cmd)
+    reorder_argv[0] = sys.executable
+    proc = subprocess.run(
+        reorder_argv,
+        input=json.dumps({"order": ["pinea_deck", "my_demo"], "reload_launcher_if_fg": False}).encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    out = json.loads(proc.stdout.decode("utf-8"))
+    assert out["applied_order"] == ["pinea_deck", "my_demo", "launcher", "camera", "minicpm_chat"]
+    assert out["launcher_reloaded"] is False
+    assert extract_desktop_order(info_path.read_text(encoding="utf-8")) == out["applied_order"]
+
+    reset_cmd = build_reset_app_info_script(str(apps_dir))
+    reset_argv = shlex.split(reset_cmd)
+    reset_argv[0] = sys.executable
+    proc2 = subprocess.run(
+        reset_argv,
+        input=json.dumps({"reload_launcher_if_fg": False}).encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    out2 = json.loads(proc2.stdout.decode("utf-8"))
+    assert out2["applied_order"] == ["launcher", "camera", "minicpm_chat", "pinea_deck", "my_demo"]
+    assert extract_desktop_order(info_path.read_text(encoding="utf-8")) == out2["applied_order"]
+
+
+def test_board_order_persistence_drift_detection_and_auto_reapply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    cfg = AppConfig(board=BoardConfig(hosts=["10.79.64.1"]), product_root=tmp_path)
+    manager = BoardSSHManager(cfg, product_root=tmp_path)
+
+    board_info_state = {"text": SAMPLE_APP_INFO, "reorders": 0, "resets": 0}
+
+    def fake_run_ssh(cmd: str, **kwargs: object) -> tuple[str, subprocess.CompletedProcess[bytes]]:
+        stdin_bytes = kwargs.get("stdin_bytes")
+        if "===APPINFO===" in cmd:
+            out = f"===FG===\n  102 /maixapp/apps/launcher/launcher daemon\n===APPINFO===\n{board_info_state['text']}\n"
+            return "10.79.64.1", subprocess.CompletedProcess([], 0, out.encode("utf-8"), b"")
+        if "pinea_tmp" in cmd:
+            board_info_state["reorders"] += 1
+            req = json.loads(stdin_bytes.decode("utf-8")) if isinstance(stdin_bytes, bytes) else {}
+            new_text, applied = reorder_app_info_text(board_info_state["text"], req.get("order") or [])
+            board_info_state["text"] = new_text
+            res = {"applied_order": applied, "foreground_app": "launcher", "launcher_reloaded": True}
+            return "10.79.64.1", subprocess.CompletedProcess([], 0, json.dumps(res).encode("utf-8"), b"")
+        if "gen_app_info.py" in cmd and "reload_if_fg" in cmd:
+            board_info_state["resets"] += 1
+            board_info_state["text"] = SAMPLE_APP_INFO
+            applied = extract_desktop_order(SAMPLE_APP_INFO)
+            res = {"applied_order": applied, "foreground_app": "launcher", "launcher_reloaded": True}
+            return "10.79.64.1", subprocess.CompletedProcess([], 0, json.dumps(res).encode("utf-8"), b"")
+        if "rm -rf" in cmd and "gen_app_info.py" in cmd:
+            # 模拟卸载 my_demo 后 gen_app_info.py 重置了顺序
+            lines_without_demo = SAMPLE_APP_INFO.split("[my_demo]")[0]
+            board_info_state["text"] = lines_without_demo
+            return "10.79.64.1", subprocess.CompletedProcess([], 0, b"", b"")
+        return "10.79.64.1", subprocess.CompletedProcess([], 0, b"", b"")
+
+    monkeypatch.setattr(manager, "run_ssh", fake_run_ssh)
+
+    # 非法或空顺序直接抛 ValueError
+    with pytest.raises(ValueError):
+        manager.set_apps_order([])
+    with pytest.raises(ValueError):
+        manager.set_apps_order(["bad/id"])
+
+    # 保存自定义顺序：落盘 storage/board_order.json，list_apps 无漂移
+    res = manager.set_apps_order(["pinea_deck", "my_demo"])
+    assert res["ok"] is True
+    assert res["launcher_reloaded"] is True
+    assert res["order"][:2] == ["pinea_deck", "my_demo"]
+    assert (tmp_path / "storage" / "board_order.json").is_file()
+
+    snap1 = manager.list_apps()
+    assert snap1["desktop_order"][:2] == ["pinea_deck", "my_demo"]
+    assert snap1["order_drifted"] is False
+
+    # 模拟外部 OTA 冲掉板端顺序 -> list_apps 检测到 order_drifted=True
+    board_info_state["text"] = SAMPLE_APP_INFO
+    snap_drifted = manager.list_apps()
+    assert snap_drifted["order_drifted"] is True
+    assert snap_drifted["saved_order"][:2] == ["pinea_deck", "my_demo"]
+
+    # 卸载自建应用触发 gen_app_info.py 后，自动剔除已卸载项并续保剩余自定义顺序
+    reorders_before = board_info_state["reorders"]
+    manager.uninstall_custom_app("my_demo")
+    assert board_info_state["reorders"] == reorders_before + 1
+    assert extract_desktop_order(board_info_state["text"])[0] == "pinea_deck"
+    assert "my_demo" not in manager._load_saved_order()
+
+    # 恢复默认顺序并清空本地记忆
+    reset_res = manager.reset_apps_order()
+    assert reset_res["ok"] is True
+    assert board_info_state["resets"] == 1
+    assert not (tmp_path / "storage" / "board_order.json").exists()
+    snap_reset = manager.list_apps()
+    assert snap_reset["order_drifted"] is False
+    assert snap_reset["saved_order"] == []
+
 

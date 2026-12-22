@@ -1545,6 +1545,302 @@ kbd {
   opacity: 0.42;
 }
 
+.tab-dirty-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.72);
+  flex: none;
+}
+
+.desktop-rank-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.desktop-rank-badge.is-first-screen {
+  background: var(--cyan-soft);
+  border-color: rgba(56, 189, 248, 0.34);
+  color: var(--cyan);
+}
+
+/* ==================== 板端桌面 3 列排序视图 ==================== */
+.desktop-drift-banner {
+  margin-bottom: 10px;
+}
+
+.desktop-order-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 11px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.desktop-order-toolbar.is-dirty {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: linear-gradient(90deg, rgba(251, 191, 36, 0.08) 0%, var(--surface-inset) 55%);
+}
+
+.desktop-toolbar-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.desktop-order-status {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.desktop-order-toolbar.is-dirty .desktop-order-status {
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.desktop-toolbar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.desktop-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.desktop-grid > .empty-state {
+  grid-column: 1 / -1;
+}
+
+.desktop-fold-divider {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 2px 0;
+  color: var(--cyan);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.desktop-fold-divider::before,
+.desktop-fold-divider::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.42), transparent);
+}
+
+.desktop-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 10px 9px;
+  border-radius: var(--radius-md);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    box-shadow 140ms ease,
+    opacity 140ms ease;
+}
+
+.desktop-tile[draggable="true"] {
+  cursor: grab;
+}
+
+.desktop-tile[draggable="true"]:active {
+  cursor: grabbing;
+}
+
+.desktop-tile:hover {
+  border-color: var(--border-strong);
+  background: #141A25;
+}
+
+.desktop-tile.is-first-screen {
+  border-color: rgba(56, 189, 248, 0.28);
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.06) 0%, var(--surface-inset) 58%);
+}
+
+.desktop-tile.is-running {
+  border-color: rgba(52, 211, 153, 0.5);
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.14);
+}
+
+.desktop-tile.is-moved {
+  border-color: rgba(251, 191, 36, 0.48);
+  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.14);
+}
+
+.desktop-tile.is-dragging {
+  opacity: 0.42;
+  border-style: dashed;
+  border-color: var(--cyan);
+}
+
+.desktop-tile.is-drop-before {
+  box-shadow: -3px 0 0 0 var(--cyan), 0 0 0 1px rgba(56, 189, 248, 0.52);
+  border-color: var(--cyan);
+}
+
+.desktop-tile.is-drop-after {
+  box-shadow: 3px 0 0 0 var(--cyan), 0 0 0 1px rgba(56, 189, 248, 0.52);
+  border-color: var(--cyan);
+}
+
+.desktop-tile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.desktop-tile-rank {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.desktop-tile.is-first-screen .desktop-tile-rank {
+  color: var(--cyan);
+}
+
+.desktop-tile.is-moved .desktop-tile-rank {
+  color: var(--amber);
+}
+
+.desktop-rank-delta {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--amber);
+  opacity: 0.92;
+}
+
+.desktop-tile-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.desktop-group-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.desktop-group-tag.tag-custom {
+  color: var(--cyan);
+  border-color: rgba(56, 189, 248, 0.3);
+  background: var(--cyan-soft);
+}
+
+.desktop-group-tag.tag-modelbest {
+  color: var(--amber);
+  border-color: rgba(251, 191, 36, 0.28);
+  background: var(--amber-soft);
+}
+
+.desktop-tile-body {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.desktop-tile-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.desktop-tile-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.desktop-tile-id {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.desktop-tile-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.desktop-move-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.desktop-move-btn {
+  min-width: 24px;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+}
+
 /* 搜索框（内嵌 / 快捷键提示与清空按钮） */
 .search-field {
   position: relative;
@@ -2365,6 +2661,10 @@ dialog::backdrop {
 
   .quick-actions-danger .btn {
     width: 100%;
+  }
+
+  .desktop-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

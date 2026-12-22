@@ -32,6 +32,15 @@ class DeployRequest(BaseModel):
     launch: bool = True
 
 
+class AppsOrderRequest(BaseModel):
+    order: list[str] = Field(..., min_length=1, max_length=256)
+    reload_launcher: bool = True
+
+
+class AppsOrderResetRequest(BaseModel):
+    reload_launcher: bool = True
+
+
 class TouchInputRequest(BaseModel):
     action: str = Field(..., min_length=1, max_length=16)
     x: float = 0.0
@@ -280,6 +289,23 @@ def create_app(
     def board_stop_foreground() -> dict[str, Any]:
         try:
             return manager.stop_foreground_app()
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
+
+    @board_router.post("/apps/order")
+    def board_set_apps_order(payload: AppsOrderRequest) -> dict[str, Any]:
+        try:
+            return manager.set_apps_order(payload.order, reload_launcher=payload.reload_launcher)
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
+
+    @board_router.post("/apps/order/reset")
+    def board_reset_apps_order(
+        payload: Annotated[AppsOrderResetRequest | None, Body()] = None,
+    ) -> dict[str, Any]:
+        reload_launcher = payload.reload_launcher if payload is not None else True
+        try:
+            return manager.reset_apps_order(reload_launcher=reload_launcher)
         except Exception as exc:
             raise _translate_board_error(exc) from exc
 
