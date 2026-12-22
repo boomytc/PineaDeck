@@ -105,10 +105,21 @@ class ExternalProjectConfig:
 
 
 @dataclass
+class MirrorConfig:
+    default_fps: int = 10
+    default_quality: int = 75
+    max_viewers: int = 4
+    idle_stop_delay_s: float = 3.0
+    touch_watchdog_s: float = 10.0
+    min_tap_ms: int = 50
+
+
+@dataclass
 class AppConfig:
     server: ServerConfig = field(default_factory=ServerConfig)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     board: BoardConfig = field(default_factory=BoardConfig)
+    mirror: MirrorConfig = field(default_factory=MirrorConfig)
     external_projects: list[ExternalProjectConfig] = field(default_factory=list)
     product_root: Path = field(default_factory=lambda: get_product_root())
 
@@ -251,6 +262,7 @@ def load_config(
     server_raw = merged.get("server") if isinstance(merged.get("server"), dict) else {}
     telemetry_raw = merged.get("telemetry") if isinstance(merged.get("telemetry"), dict) else {}
     board_raw = merged.get("board") if isinstance(merged.get("board"), dict) else {}
+    mirror_raw = merged.get("mirror") if isinstance(merged.get("mirror"), dict) else {}
 
     server_cfg = ServerConfig(
         host=str(server_raw.get("host", "0.0.0.0")).strip() or "0.0.0.0",
@@ -283,10 +295,20 @@ def load_config(
         ),
     )
 
+    mirror_cfg = MirrorConfig(
+        default_fps=max(1, min(15, int(mirror_raw.get("default_fps", 10)))),
+        default_quality=max(40, min(85, int(mirror_raw.get("default_quality", 75)))),
+        max_viewers=max(1, min(8, int(mirror_raw.get("max_viewers", 4)))),
+        idle_stop_delay_s=max(0.5, float(mirror_raw.get("idle_stop_delay_s", 3.0))),
+        touch_watchdog_s=max(2.0, float(mirror_raw.get("touch_watchdog_s", 10.0))),
+        min_tap_ms=max(20, min(500, int(mirror_raw.get("min_tap_ms", 50)))),
+    )
+
     cfg = AppConfig(
         server=server_cfg,
         telemetry=telemetry_cfg,
         board=board_cfg,
+        mirror=mirror_cfg,
         external_projects=_parse_external_projects(merged.get("external_projects")),
         product_root=root,
     )

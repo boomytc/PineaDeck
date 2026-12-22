@@ -71,4 +71,12 @@ board:
     - "minicpm"
     - "pc_monitor"
 
+mirror:
+  default_fps: 10
+  default_quality: 75
+  max_viewers: 4
+  idle_stop_delay_s: 3.0
+  touch_watchdog_s: 10.0
+  min_tap_ms: 50
+
 external_projects: []

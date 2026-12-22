@@ -1336,9 +1336,122 @@ dialog::backdrop {
   gap: 10px;
 }
 
+/* 远程屏幕与操控面板 */
+.mirror-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mirror-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mirror-panel-body {
+  padding-top: 4px;
+}
+
+.mirror-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 640px) minmax(240px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.mirror-stage-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mirror-bezel {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  background: #07090e;
+  border: 2px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+}
+
+.mirror-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  user-select: none;
+  cursor: crosshair;
+  background: #090c12;
+}
+
+.mirror-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 20px;
+  text-align: center;
+  background: rgba(9, 12, 18, 0.78);
+  backdrop-filter: blur(3px);
+}
+
+.mirror-overlay-text {
+  margin: 0;
+  color: var(--text);
+  font-size: 13.5px;
+  max-width: 360px;
+  line-height: 1.5;
+}
+
+.mirror-statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 2px;
+}
+
+.mirror-controls-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mirror-ctrl-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.mirror-btn-row,
+.mirror-preset-group,
+.mirror-meta-rows {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mirror-hint {
+  margin: 0;
+  line-height: 1.5;
+}
+
 /* 响应式断点 */
 @media (max-width: 980px) {
-  .overview-grid {
+  .overview-grid,
+  .mirror-layout {
     grid-template-columns: 1fr;
   }
 }

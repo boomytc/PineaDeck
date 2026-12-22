@@ -172,14 +172,22 @@ def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
         "app-search-input",
         "log-drawer",
         "toast-region",
+        "mirror-section",
+        "mirror-panel-body",
+        "mirror-canvas",
+        "btn-mirror-toggle",
+        "btn-mirror-snapshot",
+        "btn-func-short",
+        "btn-func-long",
     ]
     for element_id in required_ids:
         assert f'id="{element_id}"' in html, f"页面缺少必要元素 id={element_id}"
 
-    # 默认激活自建应用分组，其余分组面板默认隐藏
+    # 默认激活自建应用分组，其余分组面板与远程屏幕默认隐藏（零常驻开销）
     assert re.search(r'id="tab-custom"[^>]*aria-selected="true"', html)
     assert re.search(r'id="panel-modelbest"[^>]*hidden', html)
     assert re.search(r'id="panel-sipeed"[^>]*hidden', html)
+    assert re.search(r'id="mirror-panel-body"[^>]*hidden', html)
 
     # 禁止外部 CDN 资源链接（独立离线可用）
     assert not re.search(r'<(?:script|link)[^>]+(?:src|href)=["\']https?://', html, re.IGNORECASE)
@@ -213,6 +221,9 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
         "/api/board/deploy/external/",
         "/api/board/cleanup",
         "/api/board/power/",
+        "/api/board/mirror/ws",
+        "/api/board/mirror/snapshot",
+        "/api/board/input/key",
     ]
     for endpoint in required_endpoints:
         assert endpoint in js, f"app.js 缺少后端接口对接: {endpoint}"

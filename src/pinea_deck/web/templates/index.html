@@ -255,6 +255,113 @@
         </article>
       </section>
 
+      <!-- 远程实时屏幕与浏览器操控（默认折叠关闭，按需拉流，零观众自动停流） -->
+      <section id="mirror-section" class="surface-card mirror-section" aria-labelledby="mirror-heading">
+        <div class="workspace-head mirror-head">
+          <div class="card-heading-group">
+            <h2 id="mirror-heading" class="card-title">远程屏幕与操控</h2>
+            <span id="mirror-state-pill" class="pill pill-sm pill-muted">已关闭</span>
+            <span id="mirror-metrics-chip" class="meta-chip mono-text">按需开启 · 零常驻开销</span>
+          </div>
+          <div class="card-header-actions">
+            <button type="button" id="btn-mirror-snapshot" class="btn btn-sm btn-secondary">
+              一键截图
+            </button>
+            <button
+              type="button"
+              id="btn-mirror-toggle"
+              class="btn btn-sm btn-primary"
+              aria-expanded="false"
+              aria-controls="mirror-panel-body"
+            >
+              展开远程屏幕
+            </button>
+          </div>
+        </div>
+
+        <div id="mirror-panel-body" class="mirror-panel-body" hidden>
+          <div class="mirror-layout">
+            <div class="mirror-stage-wrap">
+              <div class="mirror-bezel">
+                <canvas
+                  id="mirror-canvas"
+                  class="mirror-canvas"
+                  width="640"
+                  height="480"
+                  aria-label="松果 CAM 640x480 实时屏幕画布，支持点击与拖拽滑动"
+                ></canvas>
+                <div id="mirror-overlay" class="mirror-overlay">
+                  <p id="mirror-overlay-text" class="mirror-overlay-text">点击下方按钮连接松果 CAM 实时屏幕</p>
+                  <button type="button" id="btn-mirror-resume" class="btn btn-sm btn-primary" hidden>
+                    恢复实时投屏
+                  </button>
+                </div>
+              </div>
+              <div class="mirror-statusbar">
+                <span id="mirror-status-msg" class="tile-sub">就绪（支持直接点击、长按与拖拽滑动）</span>
+                <span id="mirror-pointer-pos" class="tile-sub mono-text">坐标 --, --</span>
+              </div>
+            </div>
+
+            <div class="mirror-controls-col">
+              <div class="mirror-ctrl-card">
+                <span class="tile-label">物理按键遥控</span>
+                <div class="mirror-btn-row">
+                  <button
+                    type="button"
+                    id="btn-func-short"
+                    class="btn btn-secondary"
+                    title="Pinea Deck 切设置菜单；普通 MaixPy 应用短按即退出"
+                  >
+                    Func 短按
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-func-long"
+                    class="btn btn-warn-outline"
+                    title="模拟持续按住 Func 键 2.1 秒（退出 Pinea Deck 或触发系统长按）"
+                  >
+                    Func 长按 (退出)
+                  </button>
+                </div>
+                <p class="tile-sub mirror-hint">直接注入原生 /dev/input/event0 与 event1，覆盖桌面、设置、面壁套件与自建应用。</p>
+              </div>
+
+              <div class="mirror-ctrl-card">
+                <span class="tile-label">帧率与画质档位（热切换）</span>
+                <div id="mirror-preset-group" class="mirror-preset-group" role="group" aria-label="投屏清晰度档位">
+                  <button type="button" class="btn btn-sm btn-secondary mirror-preset-btn" data-fps="5" data-quality="65">
+                    省流 5fps
+                  </button>
+                  <button type="button" class="btn btn-sm btn-primary mirror-preset-btn" data-fps="10" data-quality="75" aria-pressed="true">
+                    标准 10fps
+                  </button>
+                  <button type="button" class="btn btn-sm btn-secondary mirror-preset-btn" data-fps="15" data-quality="75">
+                    流畅 15fps
+                  </button>
+                </div>
+                <div class="mirror-meta-rows">
+                  <span id="mirror-osd-tag" class="meta-chip">OSD 层：未激活</span>
+                  <span id="mirror-viewers-tag" class="meta-chip">观看端：0</span>
+                </div>
+              </div>
+
+              <div class="mirror-ctrl-card">
+                <span class="tile-label">连接控制</span>
+                <div class="mirror-btn-row">
+                  <button type="button" id="btn-mirror-reconnect" class="btn btn-sm btn-secondary">
+                    重新连接
+                  </button>
+                  <button type="button" id="btn-mirror-close" class="btn btn-sm btn-danger-outline">
+                    断开并收起
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- 板端应用管理台 -->
       <section class="surface-card apps-workspace" aria-labelledby="apps-workspace-heading">
         <div class="workspace-head">

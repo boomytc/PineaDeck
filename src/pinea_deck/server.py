@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import ipaddress
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from starlette.requests import HTTPConnection
 
+from pinea_deck.board_mirror import BoardMirrorHub
 from pinea_deck.board_ssh import BoardCommandError, BoardConnectionError, BoardSSHManager
 from pinea_deck.config import AppConfig, load_config
 from pinea_deck.telemetry import TelemetryCollector
@@ -25,6 +30,20 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 
 class DeployRequest(BaseModel):
     launch: bool = True
+
+
+class TouchInputRequest(BaseModel):
+    action: str = Field(..., min_length=1, max_length=16)
+    x: float = 0.0
+    y: float = 0.0
+    x2: float | None = None
+    y2: float | None = None
+    duration_ms: int = Field(default=80, ge=20, le=2000)
+
+
+class KeyInputRequest(BaseModel):
+    mode: str = Field(default="short", min_length=1, max_length=16)
+    hold_ms: int | None = Field(default=None, ge=50, le=3000)
 
 
 def is_loopback_ip(raw_ip: str | None) -> bool:
@@ -131,25 +150,28 @@ def is_loopback_origin(origin_header: str | None, *, expected_port: int | None =
     return True
 
 
-def require_loopback(request: Request) -> None:
-    """板端管控接口安全门禁：强制客户端 IP、Host 头、Sec-Fetch-Site 与 Origin 源端口均为本机回环同端口。"""
-    client_host = request.client.host if request.client is not None else None
+def require_loopback(conn: HTTPConnection) -> None:
+    """板端管控与投屏安全门禁：统一保护 HTTP 与 WebSocket，拒绝非回环与跨站/跨端口来源。"""
+    client_host = conn.client.host if conn.client is not None else None
     if not is_loopback_ip(client_host):
         raise HTTPException(status_code=403, detail="板端管控接口仅允许本机回环访问")
-    host_header = request.headers.get("host")
+    host_header = conn.headers.get("host")
     if not is_loopback_host_header(host_header):
         raise HTTPException(status_code=403, detail="非法 Host 请求头，仅允许本机回环域名或 IP")
-    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    sec_fetch_site = (conn.headers.get("sec-fetch-site") or "").strip().lower()
     if sec_fetch_site in {"cross-site", "same-site"}:
         raise HTTPException(status_code=403, detail=f"拒绝跨源请求（Sec-Fetch-Site: {sec_fetch_site}）")
     expected_port = extract_host_header_port(host_header)
     if expected_port is None:
-        cfg = getattr(request.app.state, "config", None)
+        cfg = getattr(conn.app.state, "config", None)
         if cfg is not None:
             expected_port = int(cfg.server.port)
         else:
-            expected_port = 443 if request.url.scheme == "https" else 80
-    if not is_loopback_origin(request.headers.get("origin"), expected_port=expected_port):
+            expected_port = 443 if conn.url.scheme in {"https", "wss"} else 80
+    origin = conn.headers.get("origin")
+    if conn.scope.get("type") == "websocket" and (origin is None or origin.strip() == ""):
+        raise HTTPException(status_code=403, detail="WebSocket 握手必须携带合法的本机回环 Origin 头")
+    if not is_loopback_origin(origin, expected_port=expected_port):
         raise HTTPException(status_code=403, detail="非法 Origin 请求头，禁止跨源或跨端口调用板端管控接口")
 
 
@@ -172,12 +194,14 @@ def create_app(
     config: AppConfig | None = None,
     collector: TelemetryCollector | None = None,
     board_manager: BoardSSHManager | None = None,
+    mirror_hub: BoardMirrorHub | None = None,
 ) -> FastAPI:
     """构建 Pinea Deck FastAPI 应用实例。"""
     cfg = config or load_config()
     owns_collector = collector is None
     telemetry_collector = collector or TelemetryCollector(cfg.telemetry)
     manager = board_manager or BoardSSHManager(cfg)
+    hub = mirror_hub or BoardMirrorHub(cfg, manager)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -186,6 +210,7 @@ def create_app(
         try:
             yield
         finally:
+            await hub.shutdown()
             if owns_collector:
                 telemetry_collector.stop()
 
@@ -193,6 +218,7 @@ def create_app(
     app.state.config = cfg
     app.state.collector = telemetry_collector
     app.state.board_manager = manager
+    app.state.mirror_hub = hub
 
     static_dir = WEB_DIR / "static"
     templates_dir = WEB_DIR / "templates"
@@ -278,6 +304,124 @@ def create_app(
             return manager.power_action(action)
         except Exception as exc:
             raise _translate_board_error(exc) from exc
+
+    @board_router.get("/mirror/snapshot")
+    async def board_mirror_snapshot(quality: int = Query(default=80, ge=40, le=85)) -> Response:
+        try:
+            jpeg = await hub.capture_snapshot(quality=quality)
+            return Response(
+                content=jpeg,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "no-store"},
+            )
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
+
+    @board_router.post("/input/touch")
+    async def board_input_touch(payload: TouchInputRequest) -> dict[str, Any]:
+        try:
+            return await hub.send_touch(
+                payload.action,
+                x=payload.x,
+                y=payload.y,
+                x2=payload.x2,
+                y2=payload.y2,
+                duration_ms=payload.duration_ms,
+                owner_id="http",
+            )
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
+
+    @board_router.post("/input/key")
+    async def board_input_key(payload: KeyInputRequest) -> dict[str, Any]:
+        try:
+            return await hub.send_func_key(mode=payload.mode, hold_ms=payload.hold_ms)
+        except Exception as exc:
+            raise _translate_board_error(exc) from exc
+
+    @app.websocket("/api/board/mirror/ws")
+    async def board_mirror_ws(websocket: WebSocket) -> None:
+        try:
+            require_loopback(websocket)
+        except HTTPException:
+            await websocket.close(code=1008)
+            return
+
+        try:
+            subscriber = await hub.subscribe()
+        except OverflowError:
+            await websocket.close(code=1013)
+            return
+        except RuntimeError:
+            await websocket.close(code=1011)
+            return
+
+        try:
+            await websocket.accept()
+
+            async def sender_loop() -> None:
+                while not subscriber.closed:
+                    frame, status = await subscriber.next_event(timeout_s=10.0)
+                    if subscriber.closed:
+                        break
+                    if frame is not None:
+                        await websocket.send_bytes(frame.jpeg)
+                    if status is not None:
+                        await websocket.send_text(json.dumps(status, ensure_ascii=False))
+
+            async def receiver_loop() -> None:
+                while True:
+                    raw_text = await websocket.receive_text()
+                    try:
+                        msg = json.loads(raw_text)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    mtype = str(msg.get("type", "")).strip().lower()
+                    try:
+                        if mtype == "touch":
+                            await hub.send_touch(
+                                str(msg.get("action", "")),
+                                x=msg.get("x", 0),
+                                y=msg.get("y", 0),
+                                x2=msg.get("x2"),
+                                y2=msg.get("y2"),
+                                duration_ms=int(msg.get("duration_ms", 80)),
+                                owner_id=subscriber.subscriber_id,
+                            )
+                        elif mtype == "key":
+                            await hub.send_func_key(
+                                mode=str(msg.get("mode", "short")),
+                                hold_ms=msg.get("hold_ms"),
+                            )
+                        elif mtype == "config":
+                            await hub.set_stream_params(
+                                fps=int(msg.get("fps", cfg.mirror.default_fps)),
+                                quality=int(msg.get("quality", cfg.mirror.default_quality)),
+                            )
+                        elif mtype == "ping":
+                            await websocket.send_text(json.dumps({"type": "pong"}))
+                    except Exception as exc:
+                        await websocket.send_text(
+                            json.dumps({"type": "error", "message": str(exc)}, ensure_ascii=False)
+                        )
+
+            sender = asyncio.create_task(sender_loop())
+            receiver = asyncio.create_task(receiver_loop())
+            done, pending = await asyncio.wait(
+                {sender, receiver},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, WebSocketDisconnect, Exception):
+                    await task
+            for task in done:
+                with contextlib.suppress(asyncio.CancelledError, WebSocketDisconnect, Exception):
+                    task.result()
+        finally:
+            await hub.unsubscribe(subscriber)
 
     app.include_router(board_router)
     return app

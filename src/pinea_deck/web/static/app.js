@@ -3,6 +3,8 @@
 
   const TELEMETRY_INTERVAL_MS = 2000;
   const BOARD_POLL_INTERVAL_MS = 10000;
+  const MIRROR_MOVE_THROTTLE_MS = 33;
+  const MIRROR_HIDDEN_SLEEP_MS = 5000;
   const MAX_LOG_ENTRIES = 30;
   const GROUPS = ["custom", "modelbest", "sipeed"];
 
@@ -19,6 +21,24 @@
     telemetryTimer: null,
     boardTimer: null,
     confirmResolver: null,
+    mirror: {
+      expanded: false,
+      ws: null,
+      connected: false,
+      sleeping: false,
+      fps: 10,
+      quality: 75,
+      lastBlob: null,
+      rendering: false,
+      pendingBlob: null,
+      pointerActive: false,
+      pointerId: null,
+      lastMoveTs: 0,
+      lastMoveX: -1,
+      lastMoveY: -1,
+      hiddenTimer: null,
+      funcBusy: false,
+    },
   };
 
   const copyTimers = new WeakMap();
@@ -82,6 +102,25 @@
       "tele-extra-text",
       "endpoint-usb",
       "endpoint-lan",
+      "mirror-section",
+      "mirror-state-pill",
+      "mirror-metrics-chip",
+      "btn-mirror-snapshot",
+      "btn-mirror-toggle",
+      "mirror-panel-body",
+      "mirror-canvas",
+      "mirror-overlay",
+      "mirror-overlay-text",
+      "btn-mirror-resume",
+      "mirror-status-msg",
+      "mirror-pointer-pos",
+      "btn-func-short",
+      "btn-func-long",
+      "mirror-preset-group",
+      "mirror-osd-tag",
+      "mirror-viewers-tag",
+      "btn-mirror-reconnect",
+      "btn-mirror-close",
       "apps-summary-chip",
       "btn-deploy-deck",
       "external-projects-bar",
@@ -1345,6 +1384,468 @@
     }
   }
 
+  /* ==================== 远程实时屏幕与浏览器触控 ==================== */
+  function setMirrorPill(tone, text) {
+    const pill = els["mirror-state-pill"];
+    if (!pill) return;
+    pill.className = `pill pill-sm ${tone}`;
+    pill.textContent = text;
+  }
+
+  function showMirrorOverlay(text, showResumeBtn = false) {
+    if (els["mirror-overlay"]) els["mirror-overlay"].hidden = false;
+    if (els["mirror-overlay-text"]) els["mirror-overlay-text"].textContent = text;
+    if (els["btn-mirror-resume"]) els["btn-mirror-resume"].hidden = !showResumeBtn;
+  }
+
+  function hideMirrorOverlay() {
+    if (els["mirror-overlay"]) els["mirror-overlay"].hidden = true;
+  }
+
+  function updateMirrorPresetButtons() {
+    const group = els["mirror-preset-group"];
+    if (!group) return;
+    for (const btn of group.querySelectorAll(".mirror-preset-btn")) {
+      const fps = Number(btn.dataset.fps);
+      const quality = Number(btn.dataset.quality);
+      const active = fps === state.mirror.fps && quality === state.mirror.quality;
+      btn.classList.toggle("btn-primary", active);
+      btn.classList.toggle("btn-secondary", !active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+
+  function buildMirrorWsUrl() {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${window.location.host}/api/board/mirror/ws`;
+  }
+
+  function sendMirrorWsJson(payload) {
+    const ws = state.mirror.ws;
+    if (!ws || ws.readyState !== 1) return false;
+    try {
+      ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function drawMirrorBlob(blob) {
+    const canvas = els["mirror-canvas"];
+    if (!canvas) return;
+    state.mirror.lastBlob = blob;
+    if (state.mirror.rendering) {
+      state.mirror.pendingBlob = blob;
+      return;
+    }
+    state.mirror.rendering = true;
+    try {
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      if (typeof createImageBitmap === "function") {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        } finally {
+          if (typeof bitmap.close === "function") bitmap.close();
+        }
+      }
+      hideMirrorOverlay();
+    } catch {
+      // 忽略偶发损坏帧，等待下一帧覆盖
+    } finally {
+      state.mirror.rendering = false;
+      if (state.mirror.pendingBlob) {
+        const nextBlob = state.mirror.pendingBlob;
+        state.mirror.pendingBlob = null;
+        void drawMirrorBlob(nextBlob);
+      }
+    }
+  }
+
+  function handleMirrorStatusMessage(msg) {
+    const st = String(msg.state || "idle");
+    const fps = toFiniteNumber(msg.fps) ?? 0;
+    const kbps = toFiniteNumber(msg.kbps) ?? 0;
+    const viewers = toFiniteNumber(msg.viewers) ?? 0;
+    const osdActive = Boolean(msg.osd_active);
+    const text = String(msg.message || "");
+
+    if (els["mirror-status-msg"] && text) {
+      els["mirror-status-msg"].textContent = text;
+    }
+    if (els["mirror-osd-tag"]) {
+      els["mirror-osd-tag"].textContent = osdActive ? "OSD 层：已叠加" : "OSD 层：未激活";
+    }
+    if (els["mirror-viewers-tag"]) {
+      els["mirror-viewers-tag"].textContent = `观看端：${viewers}`;
+    }
+
+    if (st === "streaming") {
+      setMirrorPill("pill-ok", "投屏中");
+      if (els["mirror-metrics-chip"]) {
+        els["mirror-metrics-chip"].textContent = `${fps.toFixed(1)} FPS · ${kbps.toFixed(0)} KB/s · ${state.mirror.fps}fps 档`;
+      }
+      if (state.mirror.lastBlob) {
+        hideMirrorOverlay();
+      }
+    } else if (st === "switching") {
+      setMirrorPill("pill-warn", "切换中");
+      if (els["mirror-metrics-chip"]) {
+        els["mirror-metrics-chip"].textContent = "板端应用切换中…";
+      }
+    } else if (st === "connecting" || st === "reconnecting") {
+      setMirrorPill("pill-warn", st === "connecting" ? "连接中" : "重连中");
+      showMirrorOverlay(text || "正在连接松果 CAM 屏幕流…", false);
+    } else if (st === "error") {
+      setMirrorPill("pill-danger", "连接异常");
+      showMirrorOverlay(text || "投屏连接异常，请检查板端状态", true);
+    }
+  }
+
+  function disconnectMirror(reasonText = "已关闭", { markSleeping = false } = {}) {
+    clearTimeout(state.mirror.hiddenTimer);
+    state.mirror.hiddenTimer = null;
+    if (state.mirror.pointerActive) {
+      sendMirrorWsJson({ type: "touch", action: "up" });
+      state.mirror.pointerActive = false;
+      state.mirror.pointerId = null;
+    }
+    const ws = state.mirror.ws;
+    state.mirror.ws = null;
+    state.mirror.connected = false;
+    state.mirror.sleeping = markSleeping;
+    if (ws) {
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        ws.close();
+      } catch {
+        // 忽略关闭阶段异常
+      }
+    }
+    if (markSleeping) {
+      setMirrorPill("pill-warn", "已休眠");
+      if (els["mirror-metrics-chip"]) els["mirror-metrics-chip"].textContent = "后台已休眠 · 0% 板端开销";
+      showMirrorOverlay(reasonText || "标签页切到后台已自动休眠，点击恢复投屏", true);
+    } else {
+      setMirrorPill("pill-muted", "已关闭");
+      if (els["mirror-metrics-chip"]) els["mirror-metrics-chip"].textContent = "按需开启 · 零常驻开销";
+      if (els["mirror-viewers-tag"]) els["mirror-viewers-tag"].textContent = "观看端：0";
+      showMirrorOverlay(reasonText || "远程屏幕已断开", true);
+    }
+  }
+
+  function connectMirror() {
+    if (!state.mirror.expanded) return;
+    disconnectMirror("正在建立投屏连接…", { markSleeping: false });
+    state.mirror.sleeping = false;
+    setMirrorPill("pill-warn", "连接中");
+    showMirrorOverlay("正在通过本机 SSH 拉起板端屏幕流…", false);
+
+    let ws;
+    try {
+      ws = new WebSocket(buildMirrorWsUrl());
+    } catch (err) {
+      setMirrorPill("pill-danger", "连接失败");
+      showMirrorOverlay(`无法创建 WebSocket：${err.message || err}`, true);
+      return;
+    }
+
+    ws.binaryType = "blob";
+    state.mirror.ws = ws;
+
+    ws.onopen = () => {
+      if (state.mirror.ws !== ws) return;
+      state.mirror.connected = true;
+      sendMirrorWsJson({
+        type: "config",
+        fps: state.mirror.fps,
+        quality: state.mirror.quality,
+      });
+      appendLog("info", `已建立松果 CAM 远程屏幕流（${state.mirror.fps}fps / Q${state.mirror.quality}）`);
+    };
+
+    ws.onmessage = (event) => {
+      if (state.mirror.ws !== ws) return;
+      if (event.data instanceof Blob) {
+        void drawMirrorBlob(event.data);
+        return;
+      }
+      if (typeof event.data === "string") {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "status") {
+            handleMirrorStatusMessage(msg);
+          } else if (msg.type === "error" && msg.message) {
+            notify("error", msg.message);
+          }
+        } catch {
+          // 忽略非 JSON 消息
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (state.mirror.ws !== ws) return;
+      setMirrorPill("pill-danger", "连接异常");
+    };
+
+    ws.onclose = (event) => {
+      if (state.mirror.ws !== ws) return;
+      state.mirror.ws = null;
+      state.mirror.connected = false;
+      state.mirror.pointerActive = false;
+      state.mirror.pointerId = null;
+      if (!state.mirror.expanded || state.mirror.sleeping) return;
+      const msg =
+        event.code === 1013
+          ? "远程屏幕观看人数已达上限，请关闭多余标签页后重试"
+          : "投屏通道已断开，点击重新连接";
+      setMirrorPill("pill-muted", "已断开");
+      showMirrorOverlay(msg, true);
+    };
+  }
+
+  function setMirrorExpanded(expanded) {
+    state.mirror.expanded = expanded;
+    if (els["mirror-panel-body"]) els["mirror-panel-body"].hidden = !expanded;
+    if (els["btn-mirror-toggle"]) {
+      els["btn-mirror-toggle"].setAttribute("aria-expanded", expanded ? "true" : "false");
+      els["btn-mirror-toggle"].textContent = expanded ? "收起远程屏幕" : "展开远程屏幕";
+    }
+    if (expanded) {
+      updateMirrorPresetButtons();
+      connectMirror();
+    } else {
+      disconnectMirror("已收起远程屏幕", { markSleeping: false });
+    }
+  }
+
+  function canvasEventToLogicalCoords(event) {
+    const canvas = els["mirror-canvas"];
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return { x: 0, y: 0 };
+    const x = Math.max(0, Math.min(639, Math.floor(((event.clientX - rect.left) / rect.width) * 640)));
+    const y = Math.max(0, Math.min(479, Math.floor(((event.clientY - rect.top) / rect.height) * 480)));
+    return { x, y };
+  }
+
+  function triggerBlobDownload(blob) {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `pinea-screen-${stamp}.jpg`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function handleMirrorSnapshot() {
+    if (state.mirror.connected && state.mirror.lastBlob) {
+      triggerBlobDownload(state.mirror.lastBlob);
+      notify("ok", "已保存当前实时屏幕截图");
+      appendLog("ok", "已下载当前远程屏幕截图");
+      return;
+    }
+    const btn = els["btn-mirror-snapshot"];
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch("/api/board/mirror/snapshot?quality=80", {
+        headers: { Accept: "image/jpeg" },
+      });
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const data = await resp.json();
+          if (data && data.detail) detail = data.detail;
+        } catch {
+          // 忽略非 JSON 错误体
+        }
+        throw new Error(detail);
+      }
+      const blob = await resp.blob();
+      triggerBlobDownload(blob);
+      notify("ok", "已抓取并保存板端屏幕截图");
+      appendLog("ok", "已抓取单帧板端截图");
+    } catch (err) {
+      notify("error", `截屏失败：${err.message || err}`);
+      appendLog("error", `板端截屏失败：${err.message || err}`);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function handleFuncKey(mode) {
+    if (state.mirror.funcBusy) return;
+    state.mirror.funcBusy = true;
+    if (els["btn-func-short"]) els["btn-func-short"].disabled = true;
+    if (els["btn-func-long"]) els["btn-func-long"].disabled = true;
+    const cooldownMs = mode === "long" ? 2300 : 250;
+    try {
+      if (state.mirror.connected && sendMirrorWsJson({ type: "key", mode })) {
+        appendLog("info", mode === "long" ? "已发送 Func 长按（2.1s 退出）" : "已发送 Func 短按");
+      } else {
+        await apiRequest("/api/board/input/key", {
+          method: "POST",
+          body: { mode },
+          timeoutMs: 12000,
+        });
+        appendLog("info", mode === "long" ? "已发送 Func 长按（单次注入）" : "已发送 Func 短按（单次注入）");
+      }
+    } catch (err) {
+      notify("error", `Func 按键注入失败：${err.message || err}`);
+      appendLog("error", `Func 按键注入失败：${err.message || err}`);
+    } finally {
+      setTimeout(() => {
+        state.mirror.funcBusy = false;
+        if (els["btn-func-short"]) els["btn-func-short"].disabled = false;
+        if (els["btn-func-long"]) els["btn-func-long"].disabled = false;
+      }, cooldownMs);
+    }
+  }
+
+  function setupMirrorControls() {
+    const canvas = els["mirror-canvas"];
+    if (!canvas) return;
+
+    if (els["btn-mirror-toggle"]) {
+      els["btn-mirror-toggle"].addEventListener("click", () => {
+        setMirrorExpanded(!state.mirror.expanded);
+      });
+    }
+    if (els["btn-mirror-close"]) {
+      els["btn-mirror-close"].addEventListener("click", () => {
+        setMirrorExpanded(false);
+      });
+    }
+    if (els["btn-mirror-reconnect"]) {
+      els["btn-mirror-reconnect"].addEventListener("click", () => {
+        connectMirror();
+      });
+    }
+    if (els["btn-mirror-resume"]) {
+      els["btn-mirror-resume"].addEventListener("click", () => {
+        connectMirror();
+      });
+    }
+    if (els["btn-mirror-snapshot"]) {
+      els["btn-mirror-snapshot"].addEventListener("click", () => {
+        void handleMirrorSnapshot();
+      });
+    }
+    if (els["btn-func-short"]) {
+      els["btn-func-short"].addEventListener("click", () => {
+        void handleFuncKey("short");
+      });
+    }
+    if (els["btn-func-long"]) {
+      els["btn-func-long"].addEventListener("click", () => {
+        void handleFuncKey("long");
+      });
+    }
+
+    const presetGroup = els["mirror-preset-group"];
+    if (presetGroup) {
+      for (const btn of presetGroup.querySelectorAll(".mirror-preset-btn")) {
+        btn.addEventListener("click", () => {
+          const fps = Number(btn.dataset.fps);
+          const quality = Number(btn.dataset.quality);
+          if (!Number.isFinite(fps) || !Number.isFinite(quality)) return;
+          state.mirror.fps = fps;
+          state.mirror.quality = quality;
+          updateMirrorPresetButtons();
+          if (state.mirror.connected) {
+            sendMirrorWsJson({ type: "config", fps, quality });
+            appendLog("info", `已切换远程屏幕档位：${fps}fps / Q${quality}`);
+          }
+        });
+      }
+    }
+
+    canvas.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || !state.mirror.connected) return;
+      event.preventDefault();
+      const { x, y } = canvasEventToLogicalCoords(event);
+      state.mirror.pointerActive = true;
+      state.mirror.pointerId = event.pointerId;
+      state.mirror.lastMoveTs = performance.now();
+      state.mirror.lastMoveX = x;
+      state.mirror.lastMoveY = y;
+      if (typeof canvas.setPointerCapture === "function") {
+        try {
+          canvas.setPointerCapture(event.pointerId);
+        } catch {
+          // 忽略非标准捕获环境
+        }
+      }
+      if (els["mirror-pointer-pos"]) {
+        els["mirror-pointer-pos"].textContent = `按下 ${x}, ${y}`;
+      }
+      sendMirrorWsJson({ type: "touch", action: "down", x, y });
+    });
+
+    canvas.addEventListener("pointermove", (event) => {
+      const { x, y } = canvasEventToLogicalCoords(event);
+      if (els["mirror-pointer-pos"]) {
+        els["mirror-pointer-pos"].textContent = state.mirror.pointerActive
+          ? `拖拽 ${x}, ${y}`
+          : `坐标 ${x}, ${y}`;
+      }
+      if (!state.mirror.pointerActive || event.pointerId !== state.mirror.pointerId) return;
+      const now = performance.now();
+      if (x === state.mirror.lastMoveX && y === state.mirror.lastMoveY) return;
+      if (now - state.mirror.lastMoveTs < MIRROR_MOVE_THROTTLE_MS) return;
+      state.mirror.lastMoveTs = now;
+      state.mirror.lastMoveX = x;
+      state.mirror.lastMoveY = y;
+      sendMirrorWsJson({ type: "touch", action: "move", x, y });
+    });
+
+    const releasePointer = (event) => {
+      if (!state.mirror.pointerActive) return;
+      if (event && state.mirror.pointerId !== null && event.pointerId !== state.mirror.pointerId) return;
+      state.mirror.pointerActive = false;
+      state.mirror.pointerId = null;
+      sendMirrorWsJson({ type: "touch", action: "up" });
+      if (els["mirror-pointer-pos"]) {
+        els["mirror-pointer-pos"].textContent = "已抬起";
+      }
+    };
+
+    canvas.addEventListener("pointerup", releasePointer);
+    canvas.addEventListener("pointercancel", releasePointer);
+    canvas.addEventListener("lostpointercapture", releasePointer);
+
+    document.addEventListener("visibilitychange", () => {
+      if (!state.mirror.expanded) return;
+      if (document.hidden) {
+        clearTimeout(state.mirror.hiddenTimer);
+        state.mirror.hiddenTimer = setTimeout(() => {
+          if (document.hidden && state.mirror.ws) {
+            disconnectMirror("标签页在后台已自动休眠，点击恢复实时投屏", { markSleeping: true });
+          }
+        }, MIRROR_HIDDEN_SLEEP_MS);
+      } else {
+        clearTimeout(state.mirror.hiddenTimer);
+        state.mirror.hiddenTimer = null;
+      }
+    });
+
+    window.addEventListener("beforeunload", () => {
+      if (state.mirror.ws) {
+        disconnectMirror("页面关闭", { markSleeping: false });
+      }
+    });
+  }
+
   function bindEvents() {
     els["btn-refresh"].addEventListener("click", async () => {
       await withBoardAction("刷新板端状态与应用列表", async () => {
@@ -1387,6 +1888,7 @@
     initDomRefs();
     setupDialog();
     setupTabs();
+    setupMirrorControls();
     bindEvents();
 
     appendLog("info", "Pinea Deck 管控工作台初始化中…");
