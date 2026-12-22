@@ -5,11 +5,25 @@
   const BOARD_POLL_INTERVAL_MS = 10000;
   const MIRROR_MOVE_THROTTLE_MS = 33;
   const MIRROR_HIDDEN_SLEEP_MS = 5000;
+  const MIRROR_RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 8000];
+  const CONVERGENCE_DELAYS_MS = [800, 1800, 3200, 5000];
+  const FUNC_ARM_TIMEOUT_MS = 3500;
+  const FUNC_HOLD_DURATION_MS = 2100;
+  const FX_MAX_TRAIL_POINTS = 18;
+  const FX_LONG_PRESS_MS = 350;
+  const FX_FADE_OUT_MS = 250;
+  const TOAST_MAX_VISIBLE = 3;
+  const TOAST_DEDUP_MS = 2000;
+  const REBOOT_PROBE_INTERVAL_MS = 3000;
+  const REBOOT_PROBE_DURATION_MS = 45000;
   const MAX_LOG_ENTRIES = 30;
   const GROUPS = ["custom", "modelbest", "sipeed"];
+  const STORAGE_KEY_AUTO_OPEN = "pinea_deck.mirror_auto_open";
+  const STORAGE_KEY_PRESET = "pinea_deck.mirror_preset";
 
   const state = {
     activeGroup: "custom",
+    preSearchGroup: null,
     searchQuery: "",
     boardOnline: false,
     boardStatus: null,
@@ -17,15 +31,30 @@
     busyAction: false,
     logs: [],
     queuedToasts: [],
+    recentToasts: new Map(),
     lastAnnounced: "",
     telemetryTimer: null,
     boardTimer: null,
     confirmResolver: null,
+    convergenceToken: 0,
+    convergenceTimers: [],
+    rebootProbeTimer: null,
+    rebootProbeStartedAt: 0,
+    rebootSawOffline: false,
+    pairingChannel: "usb",
     mirror: {
       expanded: false,
+      autoOpen: true,
+      zoom: 1,
       ws: null,
       connected: false,
       sleeping: false,
+      manualDisconnect: false,
+      reconnectAttempts: 0,
+      reconnectTimer: null,
+      lastServerState: "idle",
+      switchSyncTimer: null,
+      focusPulseTimer: null,
       fps: 10,
       quality: 75,
       lastBlob: null,
@@ -38,6 +67,23 @@
       lastMoveY: -1,
       hiddenTimer: null,
       funcBusy: false,
+      snapshotBusy: false,
+      funcLongPhase: "idle",
+      funcArmTimer: null,
+      funcArmTickTimer: null,
+      funcArmEndsAt: 0,
+      funcHoldRaf: 0,
+      funcHoldFinishTimer: null,
+    },
+    fx: {
+      rafId: 0,
+      pointerDown: false,
+      downTs: 0,
+      x: 0,
+      y: 0,
+      ripples: [],
+      trail: [],
+      fadeOutStartTs: 0,
     },
   };
 
@@ -48,19 +94,32 @@
     return document.getElementById(id);
   }
 
+  function pickEl(...ids) {
+    for (const id of ids) {
+      if (els[id]) return els[id];
+    }
+    return null;
+  }
+
   function initDomRefs() {
     const ids = [
       "board-conn-badge",
       "board-conn-text",
+      "last-sync-text",
       "board-sync-time",
       "btn-refresh",
       "btn-reboot",
       "btn-poweroff",
+      "btn-open-pairing",
+      "btn-open-shortcuts",
+      "board-health-card",
+      "board-host-tag",
       "board-link-tag",
       "board-fg-app",
       "btn-stop-fg",
       "board-offline-banner",
       "board-offline-reason",
+      "btn-offline-retry",
       "board-os-mem-pct",
       "board-os-mem-bar",
       "board-os-mem-detail",
@@ -71,10 +130,12 @@
       "board-cmm-free",
       "board-temp-value",
       "board-busy-badge",
+      "board-busy-path",
       "board-disk-pct",
       "board-disk-bar",
       "board-disk-avail",
       "board-disk-detail",
+      "telemetry-card",
       "tele-host-tag",
       "tele-poll-badge",
       "tele-error-banner",
@@ -102,31 +163,55 @@
       "tele-extra-text",
       "endpoint-usb",
       "endpoint-lan",
+      "command-deck",
       "mirror-section",
+      "apps-section",
       "mirror-state-pill",
+      "mirror-meta-chip",
       "mirror-metrics-chip",
       "btn-mirror-snapshot",
       "btn-mirror-toggle",
       "mirror-panel-body",
+      "mirror-stage-wrap",
+      "mirror-live-dot",
+      "mirror-hud-stats",
+      "mirror-osd-badge",
+      "mirror-osd-tag",
+      "mirror-viewers-badge",
+      "mirror-viewers-tag",
+      "btn-mirror-zoom-1x",
+      "btn-mirror-zoom-15x",
+      "btn-mirror-fullscreen",
       "mirror-canvas",
+      "mirror-fx-canvas",
+      "mirror-switch-banner",
+      "mirror-switch-text",
       "mirror-overlay",
       "mirror-overlay-text",
+      "btn-mirror-reconnect-overlay",
       "btn-mirror-resume",
-      "mirror-status-msg",
+      "mirror-coord-text",
       "mirror-pointer-pos",
+      "mirror-hint",
+      "mirror-status-msg",
       "btn-func-short",
       "btn-func-long",
-      "mirror-preset-group",
-      "mirror-osd-tag",
-      "mirror-viewers-tag",
+      "btn-mirror-home",
       "btn-mirror-reconnect",
       "btn-mirror-close",
+      "mirror-preset-group",
+      "chk-mirror-auto-open",
+      "apps-summary-badge",
       "apps-summary-chip",
       "btn-deploy-deck",
       "external-projects-bar",
       "btn-cleanup-custom",
       "app-tablist",
+      "tab-custom",
+      "tab-modelbest",
+      "tab-sipeed",
       "app-search-input",
+      "btn-search-clear",
       "count-custom",
       "count-modelbest",
       "count-sipeed",
@@ -137,12 +222,17 @@
       "grid-modelbest",
       "grid-sipeed",
       "log-latest-dot",
+      "log-latest",
       "log-latest-text",
       "log-count",
+      "btn-log-toggle",
       "btn-toggle-log",
+      "btn-log-clear",
       "btn-clear-log",
       "log-drawer",
+      "log-list",
       "toast-region",
+      "sr-status",
       "sr-announcer",
       "confirm-dialog",
       "confirm-badge",
@@ -151,10 +241,69 @@
       "confirm-detail",
       "confirm-cancel-btn",
       "confirm-ok-btn",
+      "pairing-dialog",
+      "btn-pairing-usb",
+      "btn-pairing-lan",
+      "pairing-qr-canvas",
+      "shortcut-dialog",
     ];
     for (const id of ids) {
       els[id] = byId(id);
     }
+  }
+
+  function prefersReducedMotion() {
+    return (
+      typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+  }
+
+  function storageGet(key) {
+    try {
+      return window.localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function storageSet(key, value) {
+    try {
+      window.localStorage.setItem(key, value);
+    } catch {
+      // 隐私模式或存储受限时静默忽略
+    }
+  }
+
+  function loadPersistedPreferences() {
+    const savedAutoOpen = storageGet(STORAGE_KEY_AUTO_OPEN);
+    if (savedAutoOpen === "false") {
+      state.mirror.autoOpen = false;
+    } else if (savedAutoOpen === "true") {
+      state.mirror.autoOpen = true;
+    }
+    if (els["chk-mirror-auto-open"]) {
+      els["chk-mirror-auto-open"].checked = state.mirror.autoOpen;
+    }
+
+    const savedPreset = storageGet(STORAGE_KEY_PRESET);
+    if (savedPreset) {
+      try {
+        const parsed = JSON.parse(savedPreset);
+        const fps = toFiniteNumber(parsed && parsed.fps);
+        const quality = toFiniteNumber(parsed && parsed.quality);
+        if (fps !== null && quality !== null && fps >= 1 && fps <= 30 && quality >= 30 && quality <= 95) {
+          state.mirror.fps = fps;
+          state.mirror.quality = quality;
+        }
+      } catch {
+        // 忽略损坏的本地缓存
+      }
+    }
+  }
+
+  function saveMirrorPreset(fps, quality) {
+    storageSet(STORAGE_KEY_PRESET, JSON.stringify({ fps, quality }));
   }
 
   function formatTime(date = new Date()) {
@@ -193,6 +342,12 @@
     return `${(num / (1024 ** 3)).toFixed(1)} GB`;
   }
 
+  function formatCompactGigabytes(bytes) {
+    const num = toFiniteNumber(bytes);
+    if (num === null || num < 0) return "--";
+    return (num / (1024 ** 3)).toFixed(1);
+  }
+
   function formatRate(bytesPerSec) {
     const num = toFiniteNumber(bytesPerSec);
     if (num === null || num < 0) return "--";
@@ -215,7 +370,16 @@
     return "tone-green";
   }
 
+  function getCurrentForegroundApp() {
+    return (
+      (state.boardStatus && state.boardStatus.health && state.boardStatus.health.foreground_app)
+      || (state.boardApps && state.boardApps.foreground_app)
+      || ""
+    );
+  }
+
   function setMeter(barEl, valueEl, pct, options = {}) {
+    if (!barEl || !valueEl) return;
     const { cyanDefault = false } = options;
     if (pct === null || pct === undefined || !Number.isFinite(pct)) {
       barEl.style.width = "0%";
@@ -249,12 +413,21 @@
       text += "\u00A0";
     }
     state.lastAnnounced = text;
-    if (els["sr-announcer"]) {
-      els["sr-announcer"].textContent = "";
+    const liveRegion = pickEl("sr-status", "sr-announcer");
+    if (liveRegion) {
+      liveRegion.textContent = "";
       requestAnimationFrame(() => {
-        els["sr-announcer"].textContent = text;
+        liveRegion.textContent = text;
       });
     }
+  }
+
+  function anyModalOpen() {
+    return Boolean(
+      (els["confirm-dialog"] && els["confirm-dialog"].open)
+      || (els["pairing-dialog"] && els["pairing-dialog"].open)
+      || (els["shortcut-dialog"] && els["shortcut-dialog"].open),
+    );
   }
 
   /* 操作日志条（持久化每条通知，保证 Toast 消失后仍可追溯） */
@@ -273,12 +446,23 @@
 
   function renderLogs() {
     const count = state.logs.length;
-    els["log-count"].textContent = `${count} 条`;
+    const latestEl = pickEl("log-latest", "log-latest-text");
+    const listEl = pickEl("log-list", "log-drawer");
+
+    if (els["log-count"]) {
+      els["log-count"].textContent = `${count} 条`;
+    }
 
     if (count === 0) {
-      els["log-latest-dot"].className = "status-dot dot-muted";
-      els["log-latest-text"].textContent = "暂无操作记录";
-      els["log-drawer"].replaceChildren();
+      if (els["log-latest-dot"]) {
+        els["log-latest-dot"].className = "status-dot dot-muted";
+      }
+      if (latestEl) {
+        latestEl.textContent = "暂无操作记录";
+      }
+      if (listEl) {
+        listEl.replaceChildren();
+      }
       return;
     }
 
@@ -289,9 +473,14 @@
         : latest.level === "error"
           ? "dot-danger"
           : "dot-cyan";
-    els["log-latest-dot"].className = `status-dot ${dotClass}`;
-    els["log-latest-text"].textContent = `[${latest.time}] ${latest.message}`;
+    if (els["log-latest-dot"]) {
+      els["log-latest-dot"].className = `status-dot ${dotClass}`;
+    }
+    if (latestEl) {
+      latestEl.textContent = `[${latest.time}] ${latest.message}`;
+    }
 
+    if (!listEl) return;
     const frag = document.createDocumentFragment();
     for (const item of state.logs) {
       const li = document.createElement("li");
@@ -314,16 +503,16 @@
       li.append(timeSpan, lvlSpan, msgSpan);
       frag.append(li);
     }
-    els["log-drawer"].replaceChildren(frag);
+    listEl.replaceChildren(frag);
   }
 
-  /* Toast 通知（弹窗打开期间暂存，避免在 inert 背景下丢失） */
+  /* Toast 通知（弹窗打开期间暂存；2s 内同文案去重；最多同屏 3 条） */
   function notify(level, message, options = {}) {
     const { log = true, durationMs = 4500 } = options;
     if (log) {
       appendLog(level, message);
     }
-    if (els["confirm-dialog"] && els["confirm-dialog"].open) {
+    if (anyModalOpen()) {
       state.queuedToasts.push({ level, message, durationMs });
       return;
     }
@@ -331,6 +520,7 @@
   }
 
   function flushQueuedToasts() {
+    if (anyModalOpen()) return;
     while (state.queuedToasts.length > 0) {
       const item = state.queuedToasts.shift();
       showToast(item.level, item.message, item.durationMs);
@@ -340,6 +530,30 @@
   function showToast(level, message, durationMs) {
     const region = els["toast-region"];
     if (!region) return;
+
+    const textStr = String(message || "").trim();
+    if (!textStr) return;
+
+    // 2 秒内同级别同文案去重，避免轮询或连点刷屏
+    const now = Date.now();
+    const dedupKey = `${level}:${textStr}`;
+    const lastTs = state.recentToasts.get(dedupKey) || 0;
+    if (now - lastTs < TOAST_DEDUP_MS) {
+      return;
+    }
+    state.recentToasts.set(dedupKey, now);
+    if (state.recentToasts.size > 24) {
+      for (const [k, ts] of state.recentToasts.entries()) {
+        if (now - ts >= TOAST_DEDUP_MS) {
+          state.recentToasts.delete(k);
+        }
+      }
+    }
+
+    // 限制最多同屏 3 条，超出时淘汰最早一条
+    while (region.childElementCount >= TOAST_MAX_VISIBLE && region.firstElementChild) {
+      region.firstElementChild.remove();
+    }
 
     const item = document.createElement("div");
     item.className = `toast-item toast-${level}`;
@@ -354,7 +568,7 @@
 
     const text = document.createElement("span");
     text.className = "toast-text";
-    text.textContent = String(message || "");
+    text.textContent = textStr;
 
     body.append(prefix, text);
 
@@ -405,11 +619,11 @@
 
     item.append(body, closeBtn);
     region.append(item);
-    announce(message);
+    announce(textStr);
     scheduleDismiss();
   }
 
-  /* 原生 <dialog> 确认流 */
+  /* 原生 <dialog> 确认流与配对/快捷键弹窗 */
   function requestConfirmation({
     badge = "高风险确认",
     badgeTone = "danger",
@@ -424,47 +638,154 @@
       return Promise.resolve(false);
     }
 
-    els["confirm-badge"].textContent = badge;
-    els["confirm-badge"].className =
-      badgeTone === "warn" ? "pill pill-sm pill-warn" : "pill pill-sm pill-danger";
-    els["confirm-title"].textContent = title;
-    els["confirm-message"].textContent = message;
+    if (els["confirm-badge"]) {
+      els["confirm-badge"].textContent = badge;
+      els["confirm-badge"].className =
+        badgeTone === "warn" ? "pill pill-sm pill-warn" : "pill pill-sm pill-danger";
+    }
+    if (els["confirm-title"]) els["confirm-title"].textContent = title;
+    if (els["confirm-message"]) els["confirm-message"].textContent = message;
 
-    if (detail) {
-      els["confirm-detail"].textContent = detail;
-      els["confirm-detail"].hidden = false;
-    } else {
-      els["confirm-detail"].textContent = "";
-      els["confirm-detail"].hidden = true;
+    if (els["confirm-detail"]) {
+      if (detail) {
+        els["confirm-detail"].textContent = detail;
+        els["confirm-detail"].hidden = false;
+      } else {
+        els["confirm-detail"].textContent = "";
+        els["confirm-detail"].hidden = true;
+      }
     }
 
-    els["confirm-ok-btn"].textContent = confirmLabel;
-    els["confirm-ok-btn"].className =
-      confirmTone === "warn" ? "btn btn-warn-outline" : "btn btn-danger";
+    if (els["confirm-ok-btn"]) {
+      els["confirm-ok-btn"].textContent = confirmLabel;
+      els["confirm-ok-btn"].className =
+        confirmTone === "warn" ? "btn btn-warn-outline" : "btn btn-danger";
+    }
 
     dialog.returnValue = "";
 
     return new Promise((resolve) => {
       state.confirmResolver = resolve;
       dialog.showModal();
-      els["confirm-cancel-btn"].focus();
+      if (els["confirm-cancel-btn"]) els["confirm-cancel-btn"].focus();
     });
   }
 
-  function setupDialog() {
-    const dialog = els["confirm-dialog"];
-    if (!dialog) return;
+  function renderPairingQr() {
+    const canvas = els["pairing-qr-canvas"];
+    if (!canvas) return;
 
-    dialog.addEventListener("close", () => {
-      const confirmed = dialog.returnValue === "confirm";
-      dialog.returnValue = "";
-      const resolver = state.confirmResolver;
-      state.confirmResolver = null;
-      if (resolver) {
-        resolver(confirmed);
+    const usbBtn = els["btn-pairing-usb"];
+    const lanBtn = els["btn-pairing-lan"];
+    const isUsb = state.pairingChannel === "usb";
+
+    if (usbBtn) {
+      usbBtn.setAttribute("aria-pressed", isUsb ? "true" : "false");
+      usbBtn.classList.toggle("is-active", isUsb);
+    }
+    if (lanBtn) {
+      lanBtn.setAttribute("aria-pressed", !isUsb ? "true" : "false");
+      lanBtn.classList.toggle("is-active", !isUsb);
+    }
+
+    const urlEl = isUsb ? els["endpoint-usb"] : els["endpoint-lan"];
+    const url = urlEl ? urlEl.textContent.trim() : "";
+
+    if (url.startsWith("http") && window.PineaQR && typeof window.PineaQR.renderToCanvas === "function") {
+      try {
+        window.PineaQR.renderToCanvas(canvas, url, { quietZone: 4 });
+        canvas.setAttribute("aria-label", `配对二维码：${url}`);
+        return;
+      } catch (err) {
+        appendLog("error", `二维码生成失败：${err.message || err}`);
       }
-      flushQueuedToasts();
-    });
+    }
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const w = canvas.width || 220;
+    const h = canvas.height || 220;
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "#475569";
+    ctx.font = "600 13px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(isUsb ? "未检测到 USB 采集地址" : "未检测到局域网采集地址", w / 2, h / 2);
+  }
+
+  function openPairingDialog() {
+    const dialog = els["pairing-dialog"];
+    if (!dialog || typeof dialog.showModal !== "function") return;
+    const usbText = els["endpoint-usb"] ? els["endpoint-usb"].textContent.trim() : "";
+    const lanText = els["endpoint-lan"] ? els["endpoint-lan"].textContent.trim() : "";
+    if (!usbText.startsWith("http") && lanText.startsWith("http")) {
+      state.pairingChannel = "lan";
+    } else if (usbText.startsWith("http")) {
+      state.pairingChannel = "usb";
+    }
+    renderPairingQr();
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+  }
+
+  function toggleShortcutDialog() {
+    const dialog = els["shortcut-dialog"];
+    if (!dialog || typeof dialog.showModal !== "function") return;
+    if (dialog.open) {
+      dialog.close();
+    } else {
+      dialog.showModal();
+    }
+  }
+
+  function setupDialogs() {
+    const confirmDialog = els["confirm-dialog"];
+    if (confirmDialog) {
+      confirmDialog.addEventListener("close", () => {
+        const confirmed = confirmDialog.returnValue === "confirm";
+        confirmDialog.returnValue = "";
+        const resolver = state.confirmResolver;
+        state.confirmResolver = null;
+        if (resolver) {
+          resolver(confirmed);
+        }
+        flushQueuedToasts();
+      });
+    }
+
+    for (const dialogId of ["pairing-dialog", "shortcut-dialog"]) {
+      const dlg = els[dialogId];
+      if (!dlg) continue;
+      dlg.addEventListener("click", (event) => {
+        if (event.target === dlg) {
+          dlg.close();
+        }
+      });
+      dlg.addEventListener("close", () => {
+        flushQueuedToasts();
+      });
+    }
+
+    if (els["btn-open-pairing"]) {
+      els["btn-open-pairing"].addEventListener("click", openPairingDialog);
+    }
+    if (els["btn-pairing-usb"]) {
+      els["btn-pairing-usb"].addEventListener("click", () => {
+        state.pairingChannel = "usb";
+        renderPairingQr();
+      });
+    }
+    if (els["btn-pairing-lan"]) {
+      els["btn-pairing-lan"].addEventListener("click", () => {
+        state.pairingChannel = "lan";
+        renderPairingQr();
+      });
+    }
+    if (els["btn-open-shortcuts"]) {
+      els["btn-open-shortcuts"].addEventListener("click", toggleShortcutDialog);
+    }
   }
 
   /* 统一 REST 请求封装 */
@@ -497,8 +818,8 @@
 
       if (!response.ok) {
         const errMsg =
-          (data && (data.message || data.detail)) ||
-          `请求失败（HTTP ${response.status}）`;
+          (data && (data.message || data.detail))
+          || `请求失败（HTTP ${response.status}）`;
         throw new Error(String(errMsg));
       }
       if (data && data.ok === false) {
@@ -517,54 +838,65 @@
 
   /* 渲染本机遥测数据（2s 轮询） */
   function renderTelemetry(data) {
-    els["tele-error-banner"].hidden = true;
-    els["tele-poll-badge"].className = "pill pill-sm pill-ok";
+    if (els["tele-error-banner"]) els["tele-error-banner"].hidden = true;
+    if (els["tele-poll-badge"]) els["tele-poll-badge"].className = "pill pill-sm pill-ok";
 
     const hostLabel = [data.host, data.platform].filter(Boolean).join(" · ");
-    els["tele-host-tag"].textContent = hostLabel || "本机";
+    if (els["tele-host-tag"]) els["tele-host-tag"].textContent = hostLabel || "本机";
 
     // CPU
     const cpu = data.cpu || {};
     const cpuPct = parsePercent(cpu.percent);
-    if (cpuPct !== null) {
-      const tone = percentTone(cpuPct);
-      els["tele-cpu-pct"].textContent = `${Math.round(cpuPct)}%`;
-      els["tele-cpu-pct"].className = `tile-value ${tone.text}`;
-    } else {
-      els["tele-cpu-pct"].textContent = "--%";
-      els["tele-cpu-pct"].className = "tile-value tone-neutral";
+    if (els["tele-cpu-pct"]) {
+      if (cpuPct !== null) {
+        const tone = percentTone(cpuPct);
+        els["tele-cpu-pct"].textContent = `${Math.round(cpuPct)}%`;
+        els["tele-cpu-pct"].className = `tile-value ${tone.text}`;
+      } else {
+        els["tele-cpu-pct"].textContent = "--%";
+        els["tele-cpu-pct"].className = "tile-value tone-neutral";
+      }
     }
 
     const coreCount = cpu.core_count ?? (Array.isArray(cpu.cores) ? cpu.cores.length : null);
-    els["tele-cpu-count"].textContent = coreCount ? `${coreCount} 核` : "-- 核";
+    if (els["tele-cpu-count"]) {
+      els["tele-cpu-count"].textContent = coreCount ? `${coreCount} 核` : "-- 核";
+    }
 
-    if (Array.isArray(cpu.load) && cpu.load.length > 0) {
-      const loads = cpu.load.slice(0, 3).map((v) => {
-        const n = Number(v);
-        return Number.isFinite(n) ? n.toFixed(2) : "--";
-      });
-      els["tele-cpu-load"].textContent = `Load ${loads.join(" / ")}`;
-    } else {
-      els["tele-cpu-load"].textContent = "Load --";
+    if (els["tele-cpu-load"]) {
+      if (Array.isArray(cpu.load) && cpu.load.length > 0) {
+        const loads = cpu.load.slice(0, 3).map((v) => {
+          const n = Number(v);
+          return Number.isFinite(n) ? n.toFixed(2) : "--";
+        });
+        els["tele-cpu-load"].textContent = `Load ${loads.join(" / ")}`;
+      } else {
+        els["tele-cpu-load"].textContent = "Load --";
+      }
     }
 
     renderCpuCoreBars(Array.isArray(cpu.cores) ? cpu.cores : []);
 
-    // Memory & Swap
+    // Memory & Swap（紧凑格式避免 1024px 截断）
     const mem = data.mem || {};
     const memPct = parsePercent(mem.percent);
     setMeter(els["tele-mem-bar"], els["tele-mem-pct"], memPct);
-    els["tele-mem-detail"].textContent = `${formatGigabytes(mem.used)} / ${formatGigabytes(mem.total)}`;
+    if (els["tele-mem-detail"]) {
+      els["tele-mem-detail"].textContent = `${formatGigabytes(mem.used)} / ${formatGigabytes(mem.total)}`;
+    }
 
     const swapTotal = Number(mem.swap_total || 0);
     const swapUsed = Number(mem.swap_used || 0);
     const swapPct = parsePercent(mem.swap_percent) ?? 0;
-    if (swapTotal > 0) {
-      els["tele-swap-label"].textContent = `Swap ${formatGigabytes(swapUsed)} / ${formatGigabytes(swapTotal)} (${Math.round(swapPct)}%)`;
-      els["tele-swap-bar"].style.width = `${clampPercent(swapPct).toFixed(1)}%`;
-    } else {
-      els["tele-swap-label"].textContent = "Swap 未启用";
-      els["tele-swap-bar"].style.width = "0%";
+    if (els["tele-swap-label"] && els["tele-swap-bar"]) {
+      if (swapTotal > 0) {
+        els["tele-swap-label"].textContent =
+          `Swap ${formatCompactGigabytes(swapUsed)}/${formatCompactGigabytes(swapTotal)}G (${Math.round(swapPct)}%)`;
+        els["tele-swap-bar"].style.width = `${clampPercent(swapPct).toFixed(1)}%`;
+      } else {
+        els["tele-swap-label"].textContent = "Swap 未启用";
+        els["tele-swap-bar"].style.width = "0%";
+      }
     }
 
     // Network
@@ -572,35 +904,39 @@
     const interfaces = net.interfaces || {};
     const primaryName = net.primary || Object.keys(interfaces)[0] || "";
     const nicInfo = primaryName ? interfaces[primaryName] : null;
-    els["tele-net-nic"].textContent = primaryName || "无活跃网卡";
+    if (els["tele-net-nic"]) els["tele-net-nic"].textContent = primaryName || "无活跃网卡";
     if (nicInfo) {
-      els["tele-net-tx"].textContent = formatRate(nicInfo.speed_tx);
-      els["tele-net-rx"].textContent = formatRate(nicInfo.speed_rx);
-      els["tele-net-ip"].textContent = nicInfo.ip ? `IP ${nicInfo.ip}` : "IP 未分配";
+      if (els["tele-net-tx"]) els["tele-net-tx"].textContent = formatRate(nicInfo.speed_tx);
+      if (els["tele-net-rx"]) els["tele-net-rx"].textContent = formatRate(nicInfo.speed_rx);
+      if (els["tele-net-ip"]) els["tele-net-ip"].textContent = nicInfo.ip ? `IP ${nicInfo.ip}` : "IP 未分配";
     } else {
-      els["tele-net-tx"].textContent = "0 B/s";
-      els["tele-net-rx"].textContent = "0 B/s";
-      els["tele-net-ip"].textContent = "IP --";
+      if (els["tele-net-tx"]) els["tele-net-tx"].textContent = "0 B/s";
+      if (els["tele-net-rx"]) els["tele-net-rx"].textContent = "0 B/s";
+      if (els["tele-net-ip"]) els["tele-net-ip"].textContent = "IP --";
     }
 
     // Disk & Battery
     const disk = data.disk || {};
     const diskPct = parsePercent(disk.percent);
-    els["tele-disk-title"].textContent = disk.mount ? `磁盘 (${disk.mount}) & 电池` : "磁盘 & 电池";
+    if (els["tele-disk-title"]) {
+      els["tele-disk-title"].textContent = disk.mount ? `磁盘 (${disk.mount}) & 电池` : "磁盘 & 电池";
+    }
     setMeter(els["tele-disk-bar"], els["tele-disk-pct"], diskPct);
-    els["tele-disk-free"].textContent = `剩余 ${formatGigabytes(disk.free)}`;
-    els["tele-disk-total"].textContent = `共 ${formatGigabytes(disk.total)}`;
+    if (els["tele-disk-free"]) els["tele-disk-free"].textContent = `剩余 ${formatGigabytes(disk.free)}`;
+    if (els["tele-disk-total"]) els["tele-disk-total"].textContent = `共 ${formatGigabytes(disk.total)}`;
 
     const battery = data.battery || {};
-    if (battery.present) {
-      const pctText =
-        battery.percent !== null && battery.percent !== undefined
-          ? `${Math.round(Number(battery.percent))}%`
-          : "--%";
-      const chargeText = battery.plugged === true ? "充电中" : battery.plugged === false ? "电池供电" : "";
-      els["tele-battery"].textContent = chargeText ? `${pctText} · ${chargeText}` : pctText;
-    } else {
-      els["tele-battery"].textContent = "外接电源";
+    if (els["tele-battery"]) {
+      if (battery.present) {
+        const pctText =
+          battery.percent !== null && battery.percent !== undefined
+            ? `${Math.round(Number(battery.percent))}%`
+            : "--%";
+        const chargeText = battery.plugged === true ? "充电中" : battery.plugged === false ? "电池供电" : "";
+        els["tele-battery"].textContent = chargeText ? `${pctText} · ${chargeText}` : pctText;
+      } else {
+        els["tele-battery"].textContent = "外接电源";
+      }
     }
 
     // 可选温度与 GPU 摘要（Linux / 带独显主机自动展示）
@@ -634,12 +970,14 @@
         extraParts.push(gpuMetrics.length > 0 ? `${gpuName} ${gpuMetrics.join(" ")}` : gpuName);
       }
     }
-    if (extraParts.length > 0) {
-      els["tele-extra-text"].textContent = extraParts.join(" · ");
-      els["tele-extra-row"].hidden = false;
-    } else {
-      els["tele-extra-text"].textContent = "";
-      els["tele-extra-row"].hidden = true;
+    if (els["tele-extra-row"] && els["tele-extra-text"]) {
+      if (extraParts.length > 0) {
+        els["tele-extra-text"].textContent = extraParts.join(" · ");
+        els["tele-extra-row"].hidden = false;
+      } else {
+        els["tele-extra-text"].textContent = "";
+        els["tele-extra-row"].hidden = true;
+      }
     }
   }
 
@@ -652,7 +990,6 @@
       return;
     }
 
-    // 尽量复用现有柱子节点，避免每 2 秒重建 DOM 造成抖动
     if (container.childElementCount !== cores.length) {
       const frag = document.createDocumentFragment();
       for (let i = 0; i < cores.length; i += 1) {
@@ -679,71 +1016,102 @@
   }
 
   function renderTelemetryError(err) {
-    els["tele-poll-badge"].className = "pill pill-sm pill-warn";
-    els["tele-error-banner"].hidden = false;
-    els["tele-error-text"].textContent = err ? err.message : "遥测接口暂时不可用";
+    if (els["tele-poll-badge"]) els["tele-poll-badge"].className = "pill pill-sm pill-warn";
+    if (els["tele-error-banner"]) els["tele-error-banner"].hidden = false;
+    if (els["tele-error-text"]) {
+      els["tele-error-text"].textContent = err ? err.message : "遥测接口暂时不可用";
+    }
   }
 
   /* 渲染松果 CAM 状态与采集地址 */
   function renderBoardStatus(data) {
     state.boardStatus = data;
     state.boardOnline = Boolean(data && data.online);
-    els["board-sync-time"].textContent = formatTime();
 
+    const syncEl = pickEl("last-sync-text", "board-sync-time");
+    if (syncEl) syncEl.textContent = formatTime();
+
+    const linkTagEl = pickEl("board-host-tag", "board-link-tag");
     const linkType = (data && data.link_type) || (state.boardOnline ? "usb" : "offline");
     const activeHost = (data && data.active_host) || "";
 
     if (state.boardOnline) {
       if (linkType === "usb") {
-        els["board-conn-badge"].className = "pill pill-ok";
-        els["board-conn-text"].textContent = activeHost ? `USB 直连 · ${activeHost}` : "USB 直连";
-        els["board-link-tag"].textContent = activeHost ? `USB · ${activeHost}` : "USB 直连";
+        if (els["board-conn-badge"]) els["board-conn-badge"].className = "pill pill-sm pill-ok";
+        if (els["board-conn-text"]) {
+          els["board-conn-text"].textContent = activeHost ? `USB 直连 · ${activeHost}` : "USB 直连";
+        }
+        if (linkTagEl) linkTagEl.textContent = activeHost ? `USB · ${activeHost}` : "USB 直连";
       } else {
-        els["board-conn-badge"].className = "pill pill-cyan";
-        els["board-conn-text"].textContent = activeHost ? `Wi-Fi · ${activeHost}` : "Wi-Fi 已连接";
-        els["board-link-tag"].textContent = activeHost ? `Wi-Fi · ${activeHost}` : "Wi-Fi";
+        if (els["board-conn-badge"]) els["board-conn-badge"].className = "pill pill-sm pill-cyan";
+        if (els["board-conn-text"]) {
+          els["board-conn-text"].textContent = activeHost ? `Wi-Fi · ${activeHost}` : "Wi-Fi 已连接";
+        }
+        if (linkTagEl) linkTagEl.textContent = activeHost ? `Wi-Fi · ${activeHost}` : "Wi-Fi";
       }
-      els["board-offline-banner"].hidden = true;
+      if (els["board-offline-banner"]) els["board-offline-banner"].hidden = true;
     } else {
-      els["board-conn-badge"].className = "pill pill-danger";
-      els["board-conn-text"].textContent = activeHost ? `离线 · ${activeHost}` : "板端离线";
-      els["board-link-tag"].textContent = "离线";
-      els["board-offline-banner"].hidden = false;
-      els["board-offline-reason"].textContent =
-        (data && data.error) || "未检测到在线松果 CAM，请确认 USB 数据线或 Wi-Fi 链路可用。";
+      if (els["board-conn-badge"]) els["board-conn-badge"].className = "pill pill-sm pill-danger";
+      if (els["board-conn-text"]) {
+        els["board-conn-text"].textContent = activeHost ? `离线 · ${activeHost}` : "板端离线";
+      }
+      if (linkTagEl) linkTagEl.textContent = "离线";
+      if (els["board-offline-banner"]) els["board-offline-banner"].hidden = false;
+      if (els["board-offline-reason"]) {
+        els["board-offline-reason"].textContent =
+          (data && data.error) || "未检测到在线松果 CAM，请确认 USB 数据线或 Wi-Fi 链路可用。";
+      }
     }
 
     // 采集地址（即使板子暂时离线，本机地址也可供扫码/配置使用）
     const endpoints = (data && data.server_endpoints) || {};
-    els["endpoint-usb"].textContent = endpoints.usb || "未检测到 USB 网卡地址";
-    els["endpoint-lan"].textContent = endpoints.lan || "未检测到局域网地址";
+    if (els["endpoint-usb"]) {
+      els["endpoint-usb"].textContent = endpoints.usb || "未检测到 USB 网卡地址";
+    }
+    if (els["endpoint-lan"]) {
+      els["endpoint-lan"].textContent = endpoints.lan || "未检测到局域网地址";
+    }
+    if (els["pairing-dialog"] && els["pairing-dialog"].open) {
+      renderPairingQr();
+    }
 
     const health = (data && data.health) || null;
     if (!state.boardOnline || !health) {
-      els["board-fg-app"].textContent = "--";
+      if (els["board-fg-app"]) {
+        els["board-fg-app"].textContent = "--";
+        els["board-fg-app"].title = "板端离线";
+      }
       setMeter(els["board-os-mem-bar"], els["board-os-mem-pct"], null);
-      els["board-os-mem-detail"].textContent = "-- / -- MB";
-      els["board-os-mem-avail"].textContent = "可用 -- MB";
+      if (els["board-os-mem-detail"]) els["board-os-mem-detail"].textContent = "-- / -- MB";
+      if (els["board-os-mem-avail"]) els["board-os-mem-avail"].textContent = "可用 -- MB";
 
       setMeter(els["board-cmm-bar"], els["board-cmm-pct"], null, { cyanDefault: true });
-      els["board-cmm-detail"].textContent = "-- / -- MB";
-      els["board-cmm-free"].textContent = "空闲 -- MB";
+      if (els["board-cmm-detail"]) els["board-cmm-detail"].textContent = "-- / -- MB";
+      if (els["board-cmm-free"]) els["board-cmm-free"].textContent = "空闲 -- MB";
 
-      els["board-temp-value"].textContent = "-- °C";
-      els["board-temp-value"].className = "tile-value tone-neutral";
-      els["board-busy-badge"].textContent = "未知";
-      els["board-busy-badge"].className = "pill pill-sm pill-muted";
+      if (els["board-temp-value"]) {
+        els["board-temp-value"].textContent = "-- °C";
+        els["board-temp-value"].className = "tile-value tone-neutral";
+      }
+      if (els["board-busy-badge"]) {
+        els["board-busy-badge"].textContent = "未知";
+        els["board-busy-badge"].className = "pill pill-xs pill-muted";
+      }
 
       setMeter(els["board-disk-bar"], els["board-disk-pct"], null);
-      els["board-disk-avail"].textContent = "剩余 --";
-      els["board-disk-detail"].textContent = "-- / --";
+      if (els["board-disk-avail"]) els["board-disk-avail"].textContent = "剩余 --";
+      if (els["board-disk-detail"]) els["board-disk-detail"].textContent = "-- / --";
       updateActionAvailability();
       return;
     }
 
-    // 前台应用
+    // 前台应用（点击可跳转高亮定位）
     const fgApp = health.foreground_app || "launcher";
-    els["board-fg-app"].textContent = fgApp;
+    if (els["board-fg-app"]) {
+      els["board-fg-app"].textContent = fgApp;
+      els["board-fg-app"].title =
+        fgApp === "launcher" ? "当前位于系统桌面" : `点击定位前台应用：${fgApp}`;
+    }
 
     // OS 内存
     const osUsed = toFiniteNumber(health.os_mem_used_mb);
@@ -751,14 +1119,18 @@
     const osAvail = toFiniteNumber(health.os_mem_avail_mb);
     const osPct = osTotal !== null && osTotal > 0 && osUsed !== null ? (osUsed / osTotal) * 100 : null;
     setMeter(els["board-os-mem-bar"], els["board-os-mem-pct"], osPct);
-    els["board-os-mem-detail"].textContent =
-      osUsed !== null && osTotal !== null && osTotal > 0
-        ? `${Math.round(osUsed)} / ${Math.round(osTotal)} MB`
-        : "-- / -- MB";
-    els["board-os-mem-avail"].textContent =
-      osAvail !== null && osTotal !== null && osTotal > 0
-        ? `可用 ${Math.round(osAvail)} MB`
-        : "可用 -- MB";
+    if (els["board-os-mem-detail"]) {
+      els["board-os-mem-detail"].textContent =
+        osUsed !== null && osTotal !== null && osTotal > 0
+          ? `${Math.round(osUsed)} / ${Math.round(osTotal)} MB`
+          : "-- / -- MB";
+    }
+    if (els["board-os-mem-avail"]) {
+      els["board-os-mem-avail"].textContent =
+        osAvail !== null && osTotal !== null && osTotal > 0
+          ? `可用 ${Math.round(osAvail)} MB`
+          : "可用 -- MB";
+    }
 
     // CMM 池
     const cmmUsed = toFiniteNumber(health.cmm_used_mb);
@@ -766,71 +1138,127 @@
     const cmmFree = toFiniteNumber(health.cmm_free_mb);
     const cmmPct = cmmTotal !== null && cmmTotal > 0 && cmmUsed !== null ? (cmmUsed / cmmTotal) * 100 : null;
     setMeter(els["board-cmm-bar"], els["board-cmm-pct"], cmmPct, { cyanDefault: true });
-    els["board-cmm-detail"].textContent =
-      cmmUsed !== null && cmmTotal !== null && cmmTotal > 0
-        ? `${Math.round(cmmUsed)} / ${Math.round(cmmTotal)} MB`
-        : "-- / -- MB";
-    els["board-cmm-free"].textContent =
-      cmmFree !== null && cmmTotal !== null && cmmTotal > 0
-        ? `空闲 ${Math.round(cmmFree)} MB`
-        : "空闲 -- MB";
+    if (els["board-cmm-detail"]) {
+      els["board-cmm-detail"].textContent =
+        cmmUsed !== null && cmmTotal !== null && cmmTotal > 0
+          ? `${Math.round(cmmUsed)} / ${Math.round(cmmTotal)} MB`
+          : "-- / -- MB";
+    }
+    if (els["board-cmm-free"]) {
+      els["board-cmm-free"].textContent =
+        cmmFree !== null && cmmTotal !== null && cmmTotal > 0
+          ? `空闲 ${Math.round(cmmFree)} MB`
+          : "空闲 -- MB";
+    }
 
     // 芯片温度与忙锁
     const tempVal = toFiniteNumber(health.cpu_temp_c);
-    if (tempVal !== null) {
-      els["board-temp-value"].textContent = `${tempVal.toFixed(1)} °C`;
-      els["board-temp-value"].className = `tile-value ${tempTone(tempVal)}`;
-    } else {
-      els["board-temp-value"].textContent = "-- °C";
-      els["board-temp-value"].className = "tile-value tone-neutral";
+    if (els["board-temp-value"]) {
+      if (tempVal !== null) {
+        els["board-temp-value"].textContent = `${tempVal.toFixed(1)} °C`;
+        els["board-temp-value"].className = `tile-value ${tempTone(tempVal)}`;
+      } else {
+        els["board-temp-value"].textContent = "-- °C";
+        els["board-temp-value"].className = "tile-value tone-neutral";
+      }
     }
 
     const busyLock = health.busy_lock || {};
-    if (busyLock.exists && busyLock.alive) {
-      els["board-busy-badge"].textContent = busyLock.pid ? `占用中 · PID ${busyLock.pid}` : "占用中";
-      els["board-busy-badge"].className = "pill pill-sm pill-warn";
-    } else if (busyLock.exists && !busyLock.alive) {
-      els["board-busy-badge"].textContent = busyLock.pid ? `残留锁 · PID ${busyLock.pid}` : "残留锁";
-      els["board-busy-badge"].className = "pill pill-sm pill-danger";
-    } else {
-      els["board-busy-badge"].textContent = "空闲无锁";
-      els["board-busy-badge"].className = "pill pill-sm pill-ok";
+    if (els["board-busy-badge"]) {
+      if (busyLock.exists && busyLock.alive) {
+        els["board-busy-badge"].textContent = busyLock.pid ? `占用中 · PID ${busyLock.pid}` : "占用中";
+        els["board-busy-badge"].className = "pill pill-xs pill-warn";
+      } else if (busyLock.exists && !busyLock.alive) {
+        els["board-busy-badge"].textContent = busyLock.pid ? `残留锁 · PID ${busyLock.pid}` : "残留锁";
+        els["board-busy-badge"].className = "pill pill-xs pill-danger";
+      } else {
+        els["board-busy-badge"].textContent = "空闲无锁";
+        els["board-busy-badge"].className = "pill pill-xs pill-ok";
+      }
     }
 
     // 板载存储
     const diskPct = parsePercent(health.disk_percent);
     setMeter(els["board-disk-bar"], els["board-disk-pct"], diskPct);
-    els["board-disk-avail"].textContent = health.disk_avail ? `剩余 ${health.disk_avail}` : "剩余 --";
-    els["board-disk-detail"].textContent =
-      health.disk_used && health.disk_total ? `${health.disk_used} / ${health.disk_total}` : "-- / --";
+    if (els["board-disk-avail"]) {
+      els["board-disk-avail"].textContent = health.disk_avail ? `剩余 ${health.disk_avail}` : "剩余 --";
+    }
+    if (els["board-disk-detail"]) {
+      els["board-disk-detail"].textContent =
+        health.disk_used && health.disk_total ? `${health.disk_used} / ${health.disk_total}` : "-- / --";
+    }
 
     updateActionAvailability();
   }
 
-  /* 渲染板端应用管理台 */
+  /* 渲染板端应用管理台（含跨组搜索可见性与视觉降噪） */
+  function matchesSearch(app, query) {
+    if (!query) return true;
+    const needle = query.toLowerCase();
+    const fields = [app.name_zh, app.name, app.id, app.author, app.desc, app.version];
+    return fields.some((f) => f && String(f).toLowerCase().includes(needle));
+  }
+
   function renderBoardApps(data) {
     state.boardApps = data;
     const groups = (data && data.groups) || {};
-    const customList = Array.isArray(groups.custom) ? groups.custom : [];
-    const modelbestList = Array.isArray(groups.modelbest) ? groups.modelbest : [];
-    const sipeedList = Array.isArray(groups.sipeed) ? groups.sipeed : [];
+    const lists = {
+      custom: Array.isArray(groups.custom) ? groups.custom : [],
+      modelbest: Array.isArray(groups.modelbest) ? groups.modelbest : [],
+      sipeed: Array.isArray(groups.sipeed) ? groups.sipeed : [],
+    };
 
-    els["count-custom"].textContent = String(customList.length);
-    els["count-modelbest"].textContent = String(modelbestList.length);
-    els["count-sipeed"].textContent = String(sipeedList.length);
+    const isSearching = Boolean(state.searchQuery);
+    const filteredMap = {};
+    for (const key of GROUPS) {
+      filteredMap[key] = isSearching
+        ? lists[key].filter((app) => matchesSearch(app, state.searchQuery))
+        : lists[key];
+      const countEl = els[`count-${key}`];
+      const tabEl = els[`tab-${key}`];
+      if (countEl) {
+        countEl.textContent = String(filteredMap[key].length);
+      }
+      if (tabEl) {
+        if (isSearching) {
+          tabEl.title = `匹配 ${filteredMap[key].length} / 共 ${lists[key].length}`;
+          tabEl.classList.toggle("is-dimmed", filteredMap[key].length === 0);
+        } else {
+          tabEl.removeAttribute("title");
+          tabEl.classList.remove("is-dimmed");
+        }
+      }
+    }
 
-    const totalApps = customList.length + modelbestList.length + sipeedList.length;
-    if (data && data.online) {
-      els["apps-summary-chip"].textContent = `共 ${totalApps} 个应用 · 自建 ${customList.length} 个`;
-    } else {
-      els["apps-summary-chip"].textContent = "板端离线，无法读取应用列表";
+    // 跨组搜索自动跳转：当前组 0 命中且其他组有命中时，自动切换到首个命中组
+    if (isSearching && filteredMap[state.activeGroup].length === 0) {
+      const firstHit = GROUPS.find((key) => filteredMap[key].length > 0);
+      if (firstHit) {
+        selectGroup(firstHit);
+      }
+    }
+
+    const totalApps = lists.custom.length + lists.modelbest.length + lists.sipeed.length;
+    const summaryEl = pickEl("apps-summary-badge", "apps-summary-chip");
+    if (summaryEl) {
+      if (data && data.online) {
+        if (isSearching) {
+          const hitTotal =
+            filteredMap.custom.length + filteredMap.modelbest.length + filteredMap.sipeed.length;
+          summaryEl.textContent = `匹配 ${hitTotal} / 共 ${totalApps} 个应用`;
+        } else {
+          summaryEl.textContent = `共 ${totalApps} 个应用 · 自建 ${lists.custom.length} 个`;
+        }
+      } else {
+        summaryEl.textContent = "板端离线，无法读取应用列表";
+      }
     }
 
     renderExternalProjects(Array.isArray(data && data.external_projects) ? data.external_projects : []);
 
-    renderAppGroup("custom", customList, data);
-    renderAppGroup("modelbest", modelbestList, data);
-    renderAppGroup("sipeed", sipeedList, data);
+    for (const key of GROUPS) {
+      renderAppGroup(key, filteredMap[key], data);
+    }
 
     updateActionAvailability();
   }
@@ -860,7 +1288,7 @@
       if (proj.available === false || state.busyAction) {
         btn.disabled = true;
       }
-      btn.addEventListener("click", () => handleDeployExternal(proj));
+      btn.addEventListener("click", () => handleDeployExternal(proj, btn));
       frag.append(btn);
     }
 
@@ -868,14 +1296,7 @@
     bar.hidden = bar.childElementCount === 0;
   }
 
-  function matchesSearch(app, query) {
-    if (!query) return true;
-    const needle = query.toLowerCase();
-    const fields = [app.name_zh, app.name, app.id, app.author, app.desc, app.version];
-    return fields.some((f) => f && String(f).toLowerCase().includes(needle));
-  }
-
-  function renderAppGroup(groupKey, apps, payload) {
+  function renderAppGroup(groupKey, filtered, payload) {
     const grid = els[`grid-${groupKey}`];
     if (!grid) return;
 
@@ -887,7 +1308,6 @@
       return;
     }
 
-    const filtered = apps.filter((app) => matchesSearch(app, state.searchQuery));
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
@@ -911,6 +1331,7 @@
 
       const card = document.createElement("article");
       card.className = isRunning ? "app-card is-running" : "app-card";
+      card.dataset.appId = String(app.id || "");
 
       const head = document.createElement("div");
       head.className = "app-card-head";
@@ -932,20 +1353,20 @@
         nameBlock.append(subEl);
       }
 
-      const statusBadge = document.createElement("span");
-      statusBadge.className = isRunning ? "pill pill-sm pill-ok" : "pill pill-sm pill-muted";
+      head.append(nameBlock);
+
+      // 视觉降噪：仅运行中卡片显示绿色「运行中」胶囊，移除非运行态冗余「已安装」胶囊
       if (isRunning) {
+        const statusBadge = document.createElement("span");
+        statusBadge.className = "pill pill-sm pill-ok";
         const dot = document.createElement("span");
         dot.className = "status-dot";
         dot.setAttribute("aria-hidden", "true");
         const label = document.createElement("span");
         label.textContent = "运行中";
         statusBadge.append(dot, label);
-      } else {
-        statusBadge.textContent = "已安装";
+        head.append(statusBadge);
       }
-
-      head.append(nameBlock, statusBadge);
 
       const metaRow = document.createElement("div");
       metaRow.className = "app-meta-row";
@@ -976,13 +1397,14 @@
       const actions = document.createElement("div");
       actions.className = "app-card-actions";
 
+      // 普通卡片启动按钮统一使用次级风格（hover 转青），主 CTA 留给部署按钮
       const launchBtn = document.createElement("button");
       launchBtn.type = "button";
-      launchBtn.className = isRunning ? "btn btn-sm btn-secondary" : "btn btn-sm btn-primary";
+      launchBtn.className = "btn btn-sm btn-secondary";
       launchBtn.textContent = isRunning ? "重新拉起" : "一键启动";
       launchBtn.disabled = state.busyAction || !state.boardOnline;
       launchBtn.dataset.action = "launch";
-      launchBtn.addEventListener("click", () => handleLaunchApp(app));
+      launchBtn.addEventListener("click", () => handleLaunchApp(app, launchBtn));
       actions.append(launchBtn);
 
       if (isRemovable) {
@@ -992,13 +1414,13 @@
         removeBtn.textContent = "卸载";
         removeBtn.disabled = state.busyAction || !state.boardOnline;
         removeBtn.dataset.action = "remove";
-        removeBtn.addEventListener("click", () => handleUninstallApp(app));
+        removeBtn.addEventListener("click", () => handleUninstallApp(app, removeBtn));
         actions.append(removeBtn);
       } else {
-        const roBadge = document.createElement("span");
-        roBadge.className = "readonly-badge";
-        roBadge.textContent = "只读保护";
-        actions.append(roBadge);
+        const roMeta = document.createElement("span");
+        roMeta.className = "readonly-meta";
+        roMeta.textContent = "只读保护";
+        actions.append(roMeta);
       }
 
       card.append(head, metaRow, desc, actions);
@@ -1008,28 +1430,96 @@
     grid.replaceChildren(frag);
   }
 
+  function jumpToForegroundAppCard() {
+    const fgId = getCurrentForegroundApp();
+    if (!fgId || fgId === "launcher") {
+      notify("info", "当前位于开发板系统桌面（launcher）", { log: false, durationMs: 2500 });
+      return;
+    }
+    const groups = (state.boardApps && state.boardApps.groups) || {};
+    let targetGroup = "";
+    for (const key of GROUPS) {
+      const list = Array.isArray(groups[key]) ? groups[key] : [];
+      if (list.some((a) => a && a.id === fgId)) {
+        targetGroup = key;
+        break;
+      }
+    }
+    if (!targetGroup) {
+      notify("info", `未在应用列表中找到前台应用「${fgId}」`, { log: false, durationMs: 2800 });
+      return;
+    }
+
+    // 若当前搜索词过滤掉了前台应用，自动清空搜索以便直达
+    if (state.searchQuery) {
+      const targetApp = groups[targetGroup].find((a) => a && a.id === fgId);
+      if (targetApp && !matchesSearch(targetApp, state.searchQuery)) {
+        clearSearch({ restoreGroup: false });
+      }
+    }
+
+    selectGroup(targetGroup);
+    const grid = els[`grid-${targetGroup}`];
+    if (!grid) return;
+    const cards = grid.querySelectorAll(".app-card");
+    let matchedCard = null;
+    for (const card of cards) {
+      if (card.dataset.appId === fgId) {
+        matchedCard = card;
+        break;
+      }
+    }
+    if (!matchedCard) return;
+
+    matchedCard.scrollIntoView({
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+      block: "center",
+    });
+    matchedCard.classList.remove("is-focus-pulse");
+    void matchedCard.offsetWidth;
+    matchedCard.classList.add("is-focus-pulse");
+    setTimeout(() => matchedCard.classList.remove("is-focus-pulse"), 1000);
+  }
+
   function updateActionAvailability() {
     const online = state.boardOnline;
     const busy = state.busyAction;
 
-    els["btn-refresh"].disabled = busy;
-    els["btn-reboot"].disabled = busy || !online;
-    els["btn-poweroff"].disabled = busy || !online;
-    els["btn-deploy-deck"].disabled = busy || !online;
+    if (els["btn-refresh"]) els["btn-refresh"].disabled = busy;
+    if (els["btn-reboot"]) els["btn-reboot"].disabled = busy || !online;
+    if (els["btn-poweroff"]) els["btn-poweroff"].disabled = busy || !online;
+    if (els["btn-deploy-deck"]) els["btn-deploy-deck"].disabled = busy || !online;
 
-    const fgApp =
-      (state.boardStatus && state.boardStatus.health && state.boardStatus.health.foreground_app) ||
-      "";
+    const fgApp = getCurrentForegroundApp();
     const onLauncher = !fgApp || fgApp === "launcher";
-    els["btn-stop-fg"].disabled = busy || !online || onLauncher;
+    if (els["btn-stop-fg"]) els["btn-stop-fg"].disabled = busy || !online || onLauncher;
+    if (els["btn-mirror-home"]) els["btn-mirror-home"].disabled = busy || !online || onLauncher;
+
+    // 同步管控远程操控与截图按钮的离线/忙碌禁用态
+    if (els["btn-func-short"]) {
+      els["btn-func-short"].disabled = !online || state.mirror.funcBusy;
+    }
+    if (els["btn-func-long"]) {
+      els["btn-func-long"].disabled = !online || state.mirror.funcBusy;
+    }
+    if (els["btn-mirror-snapshot"]) {
+      els["btn-mirror-snapshot"].disabled = !online || state.mirror.snapshotBusy;
+    }
+    if (!online && state.mirror.funcLongPhase === "armed") {
+      resetFuncLongArm();
+    }
 
     const customApps =
       (state.boardApps && state.boardApps.groups && state.boardApps.groups.custom) || [];
-    els["btn-cleanup-custom"].disabled = busy || !online || customApps.length === 0;
+    if (els["btn-cleanup-custom"]) {
+      els["btn-cleanup-custom"].disabled = busy || !online || customApps.length === 0;
+    }
 
-    for (const btn of els["external-projects-bar"].querySelectorAll("button")) {
-      const avail = btn.dataset.available !== "false";
-      btn.disabled = busy || !avail;
+    if (els["external-projects-bar"]) {
+      for (const btn of els["external-projects-bar"].querySelectorAll("button")) {
+        const avail = btn.dataset.available !== "false";
+        btn.disabled = busy || !avail;
+      }
     }
 
     for (const btn of document.querySelectorAll(".app-card button[data-action]")) {
@@ -1037,9 +1527,28 @@
     }
   }
 
-  async function withBoardAction(label, fn) {
+  function beginButtonBusy(btn, busyText) {
+    if (!btn) return () => {};
+    const savedNodes = Array.from(btn.childNodes).map((n) => n.cloneNode(true));
+    btn.classList.add("is-busy");
+    btn.setAttribute("aria-busy", "true");
+    if (busyText) {
+      btn.textContent = busyText;
+    }
+    return () => {
+      btn.classList.remove("is-busy");
+      btn.removeAttribute("aria-busy");
+      if (busyText) {
+        btn.replaceChildren(...savedNodes);
+      }
+    };
+  }
+
+  async function withBoardAction(label, fn, options = {}) {
     if (state.busyAction) return;
+    const { triggerBtn = null, busyText = "" } = options;
     state.busyAction = true;
+    const restoreBtn = beginButtonBusy(triggerBtn, busyText);
     updateActionAvailability();
     appendLog("info", `开始执行：${label}`);
     try {
@@ -1047,57 +1556,207 @@
     } catch (err) {
       notify("error", `${label}失败：${err.message || err}`);
     } finally {
+      restoreBtn();
       state.busyAction = false;
       updateActionAvailability();
     }
   }
 
+  /* ==================== 前台收敛轮询 & 应用↔投屏双向联动 ==================== */
+  function showMirrorSwitchBanner(text) {
+    if (els["mirror-switch-text"] && text) {
+      els["mirror-switch-text"].textContent = text;
+    }
+    if (els["mirror-switch-banner"]) {
+      els["mirror-switch-banner"].hidden = false;
+    }
+  }
+
+  function hideMirrorSwitchBanner() {
+    if (els["mirror-switch-banner"]) {
+      els["mirror-switch-banner"].hidden = true;
+    }
+  }
+
+  function cancelForegroundConvergence() {
+    state.convergenceToken += 1;
+    for (const tid of state.convergenceTimers) {
+      clearTimeout(tid);
+    }
+    state.convergenceTimers = [];
+  }
+
+  function waitForForegroundConvergence(expectedAppId) {
+    cancelForegroundConvergence();
+    const token = state.convergenceToken;
+
+    CONVERGENCE_DELAYS_MS.forEach((delayMs, idx) => {
+      const tid = setTimeout(async () => {
+        if (token !== state.convergenceToken) return;
+        await refreshBoardStatus({ syncAppsOnChange: true });
+        if (token !== state.convergenceToken) return;
+
+        const currentFg = getCurrentForegroundApp();
+        const matched =
+          expectedAppId === "launcher"
+            ? !currentFg || currentFg === "launcher"
+            : currentFg === expectedAppId;
+
+        if (matched) {
+          cancelForegroundConvergence();
+          if (state.mirror.lastServerState !== "switching") {
+            hideMirrorSwitchBanner();
+          }
+          // 确保应用卡片高亮立即同步到已收敛的前台应用
+          const appsFg = (state.boardApps && state.boardApps.foreground_app) || "";
+          if (appsFg !== currentFg) {
+            await refreshBoardApps();
+          }
+          return;
+        }
+
+        if (idx === CONVERGENCE_DELAYS_MS.length - 1 && state.mirror.lastServerState !== "switching") {
+          hideMirrorSwitchBanner();
+        }
+      }, delayMs);
+      state.convergenceTimers.push(tid);
+    });
+  }
+
+  function pulseMirrorBezel() {
+    const bezel = els["mirror-section"] && els["mirror-section"].querySelector(".mirror-bezel");
+    if (!bezel) return;
+    clearTimeout(state.mirror.focusPulseTimer);
+    bezel.classList.remove("is-focus-pulse");
+    void bezel.offsetWidth;
+    bezel.classList.add("is-focus-pulse");
+    state.mirror.focusPulseTimer = setTimeout(() => {
+      bezel.classList.remove("is-focus-pulse");
+      state.mirror.focusPulseTimer = null;
+    }, 600);
+  }
+
+  function focusMirrorForAppSwitch(displayName, expectedAppId) {
+    if (state.mirror.autoOpen) {
+      if (!state.mirror.expanded) {
+        setMirrorExpanded(true);
+      }
+      if (els["mirror-section"] && typeof els["mirror-section"].scrollIntoView === "function") {
+        els["mirror-section"].scrollIntoView({
+          behavior: prefersReducedMotion() ? "auto" : "smooth",
+          block: "nearest",
+        });
+      }
+      pulseMirrorBezel();
+    }
+    if (state.mirror.expanded) {
+      showMirrorSwitchBanner(`正在切换至 ${displayName}…`);
+    }
+    waitForForegroundConvergence(expectedAppId);
+  }
+
+  /* 电源重启恢复探测（45s 内每 3s 查一次上线） */
+  function stopRebootRecoveryProbe() {
+    clearTimeout(state.rebootProbeTimer);
+    state.rebootProbeTimer = null;
+    state.rebootProbeStartedAt = 0;
+    state.rebootSawOffline = false;
+  }
+
+  function startRebootRecoveryProbe() {
+    stopRebootRecoveryProbe();
+    state.rebootProbeStartedAt = Date.now();
+    state.rebootSawOffline = false;
+
+    const tick = async () => {
+      const elapsed = Date.now() - state.rebootProbeStartedAt;
+      if (elapsed > REBOOT_PROBE_DURATION_MS) {
+        stopRebootRecoveryProbe();
+        notify("info", "重启恢复探测已结束，如仍离线请稍后手动刷新状态", { durationMs: 4000 });
+        return;
+      }
+      await refreshBoardStatus({ syncAppsOnChange: false });
+      if (!state.boardOnline) {
+        state.rebootSawOffline = true;
+      } else if (state.rebootSawOffline || elapsed >= 8000) {
+        stopRebootRecoveryProbe();
+        await refreshBoardApps();
+        notify("ok", "松果 CAM 已重启并重新上线");
+        return;
+      }
+      state.rebootProbeTimer = setTimeout(tick, REBOOT_PROBE_INTERVAL_MS);
+    };
+
+    state.rebootProbeTimer = setTimeout(tick, REBOOT_PROBE_INTERVAL_MS);
+  }
+
   /* 动作处理器 */
-  async function handleLaunchApp(app) {
+  async function handleLaunchApp(app, triggerBtn = null) {
     const displayName = app.name_zh || app.name || app.id;
-    await withBoardAction(`启动应用 ${displayName}`, async () => {
-      const res = await apiRequest(`/api/board/apps/${encodeURIComponent(app.id)}/launch`, {
-        method: "POST",
-      });
-      notify("ok", res.message || `已启动 ${displayName}`);
-      await refreshBoardAll();
-    });
+    await withBoardAction(
+      `启动应用 ${displayName}`,
+      async () => {
+        const res = await apiRequest(`/api/board/apps/${encodeURIComponent(app.id)}/launch`, {
+          method: "POST",
+        });
+        notify("ok", res.message || `已启动 ${displayName}`);
+        focusMirrorForAppSwitch(displayName, app.id);
+        await refreshBoardAll();
+      },
+      { triggerBtn, busyText: "启动中…" },
+    );
   }
 
-  async function handleStopForeground() {
-    await withBoardAction("停止前台应用并回到桌面", async () => {
-      const res = await apiRequest("/api/board/apps/stop", { method: "POST" });
-      notify("ok", res.message || "已返回开发板桌面");
-      await refreshBoardAll();
-    });
+  async function handleStopForeground(triggerBtn = null) {
+    const btn = triggerBtn || els["btn-stop-fg"];
+    await withBoardAction(
+      "停止前台应用并回到桌面",
+      async () => {
+        const res = await apiRequest("/api/board/apps/stop", { method: "POST" });
+        notify("ok", res.message || "已返回开发板桌面");
+        focusMirrorForAppSwitch("开发板桌面", "launcher");
+        await refreshBoardAll();
+      },
+      { triggerBtn: btn, busyText: "返回中…" },
+    );
   }
 
-  async function handleDeployPineaDeck() {
-    await withBoardAction("部署并启动 Pinea Deck 副屏", async () => {
-      const res = await apiRequest("/api/board/deploy/pinea_deck", {
-        method: "POST",
-        body: { launch: true },
-        timeoutMs: 60000,
-      });
-      const detail = res.telemetry_url ? `（采集地址：${res.telemetry_url}）` : "";
-      notify("ok", (res.message || "Pinea Deck 副屏部署并启动完成") + detail);
-      await refreshBoardAll();
-    });
+  async function handleDeployPineaDeck(triggerBtn = null) {
+    const btn = triggerBtn || els["btn-deploy-deck"];
+    await withBoardAction(
+      "部署并启动 Pinea Deck 副屏",
+      async () => {
+        const res = await apiRequest("/api/board/deploy/pinea_deck", {
+          method: "POST",
+          body: { launch: true },
+          timeoutMs: 60000,
+        });
+        const detail = res.telemetry_url ? `（采集地址：${res.telemetry_url}）` : "";
+        notify("ok", (res.message || "Pinea Deck 副屏部署并启动完成") + detail);
+        focusMirrorForAppSwitch("Pinea Deck 副屏", "pinea_deck");
+        await refreshBoardAll();
+      },
+      { triggerBtn: btn, busyText: "部署中…" },
+    );
   }
 
-  async function handleDeployExternal(project) {
+  async function handleDeployExternal(project, triggerBtn = null) {
     const label = project.name || project.id;
-    await withBoardAction(`部署外部项目 ${label}`, async () => {
-      const res = await apiRequest(`/api/board/deploy/external/${encodeURIComponent(project.id)}`, {
-        method: "POST",
-        timeoutMs: 120000,
-      });
-      notify("ok", res.message || `外部项目 ${label} 部署完成`);
-      await refreshBoardAll();
-    });
+    await withBoardAction(
+      `部署外部项目 ${label}`,
+      async () => {
+        const res = await apiRequest(`/api/board/deploy/external/${encodeURIComponent(project.id)}`, {
+          method: "POST",
+          timeoutMs: 120000,
+        });
+        notify("ok", res.message || `外部项目 ${label} 部署完成`);
+        await refreshBoardAll();
+      },
+      { triggerBtn, busyText: "部署中…" },
+    );
   }
 
-  async function handleUninstallApp(app) {
+  async function handleUninstallApp(app, triggerBtn = null) {
     const displayName = app.name_zh || app.name || app.id;
     const confirmed = await requestConfirmation({
       badge: "卸载确认",
@@ -1110,16 +1769,21 @@
     });
     if (!confirmed) return;
 
-    await withBoardAction(`卸载应用 ${displayName}`, async () => {
-      const res = await apiRequest(`/api/board/apps/${encodeURIComponent(app.id)}`, {
-        method: "DELETE",
-      });
-      notify("ok", res.message || `已卸载 ${displayName}`);
-      await refreshBoardAll();
-    });
+    await withBoardAction(
+      `卸载应用 ${displayName}`,
+      async () => {
+        const res = await apiRequest(`/api/board/apps/${encodeURIComponent(app.id)}`, {
+          method: "DELETE",
+        });
+        notify("ok", res.message || `已卸载 ${displayName}`);
+        await refreshBoardAll();
+      },
+      { triggerBtn, busyText: "卸载中…" },
+    );
   }
 
-  async function handleCleanupCustom() {
+  async function handleCleanupCustom(triggerBtn = null) {
+    const btn = triggerBtn || els["btn-cleanup-custom"];
     const customApps =
       (state.boardApps && state.boardApps.groups && state.boardApps.groups.custom) || [];
     const names = customApps.map((a) => a.name_zh || a.name || a.id).join("、");
@@ -1134,12 +1798,16 @@
     });
     if (!confirmed) return;
 
-    await withBoardAction("归还前一键清理自建应用", async () => {
-      const res = await apiRequest("/api/board/cleanup", { method: "POST" });
-      const removed = Array.isArray(res.removed) ? res.removed.length : 0;
-      notify("ok", res.message || `已清理 ${removed} 个自建应用`);
-      await refreshBoardAll();
-    });
+    await withBoardAction(
+      "归还前一键清理自建应用",
+      async () => {
+        const res = await apiRequest("/api/board/cleanup", { method: "POST" });
+        const removed = Array.isArray(res.removed) ? res.removed.length : 0;
+        notify("ok", res.message || `已清理 ${removed} 个自建应用`);
+        await refreshBoardAll();
+      },
+      { triggerBtn: btn, busyText: "清理中…" },
+    );
   }
 
   async function handlePowerAction(action) {
@@ -1160,15 +1828,32 @@
     if (!confirmed) return;
 
     const label = isReboot ? "安全重启开发板" : "软关机开发板";
-    await withBoardAction(label, async () => {
-      const res = await apiRequest(`/api/board/power/${encodeURIComponent(action)}`, {
-        method: "POST",
-      });
-      notify("ok", res.message || (isReboot ? "已发送安全重启指令" : "已发送软关机指令，请勿立即硬断电"));
-      setTimeout(() => {
-        refreshBoardStatus({ syncAppsOnChange: true });
-      }, 2500);
-    });
+    const triggerBtn = isReboot ? els["btn-reboot"] : els["btn-poweroff"];
+    await withBoardAction(
+      label,
+      async () => {
+        const res = await apiRequest(`/api/board/power/${encodeURIComponent(action)}`, {
+          method: "POST",
+        });
+        if (!isReboot) {
+          stopRebootRecoveryProbe();
+          if (state.mirror.expanded) {
+            setMirrorExpanded(false);
+          }
+          notify("ok", res.message || "已发送软关机指令，已断开远程屏幕，请勿立即硬断电");
+          setTimeout(() => {
+            refreshBoardStatus({ syncAppsOnChange: true });
+          }, 2500);
+        } else {
+          if (state.mirror.expanded) {
+            disconnectMirror("开发板正在重启，待恢复上线后可重新连接", { markSleeping: false });
+          }
+          notify("ok", res.message || "已发送安全重启指令，正在后台监测上线恢复（最长 45s）");
+          startRebootRecoveryProbe();
+        }
+      },
+      { triggerBtn, busyText: isReboot ? "重启中…" : "关机中…" },
+    );
   }
 
   /* 轮询与数据同步 */
@@ -1193,8 +1878,8 @@
     const { syncAppsOnChange = false } = options;
     const prevOnline = state.boardOnline;
     const prevFgApp =
-      (state.boardStatus && state.boardStatus.health && state.boardStatus.health.foreground_app) ||
-      "";
+      (state.boardStatus && state.boardStatus.health && state.boardStatus.health.foreground_app)
+      || "";
     try {
       const data = await apiRequest("/api/board/status", { timeoutMs: 12000 });
       renderBoardStatus(data);
@@ -1247,21 +1932,23 @@
     }, BOARD_POLL_INTERVAL_MS);
   }
 
-  /* 分组标签页（支持键盘方向键与 Home/End，选中即切换） */
+  /* 分组标签页与跨组搜索 */
   function selectGroup(groupKey, options = {}) {
     const { focusTab = false } = options;
     if (!GROUPS.includes(groupKey)) return;
     state.activeGroup = groupKey;
 
-    const tabButtons = els["app-tablist"].querySelectorAll('[role="tab"]');
-    for (const btn of tabButtons) {
-      const selected = btn.dataset.group === groupKey;
-      btn.setAttribute("aria-selected", selected ? "true" : "false");
-      btn.tabIndex = selected ? 0 : -1;
-      if (selected && focusTab) {
-        btn.focus();
-        if (typeof btn.scrollIntoView === "function") {
-          btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (els["app-tablist"]) {
+      const tabButtons = els["app-tablist"].querySelectorAll('[role="tab"]');
+      for (const btn of tabButtons) {
+        const selected = btn.dataset.group === groupKey;
+        btn.setAttribute("aria-selected", selected ? "true" : "false");
+        btn.tabIndex = selected ? 0 : -1;
+        if (selected && focusTab) {
+          btn.focus();
+          if (typeof btn.scrollIntoView === "function") {
+            btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+          }
         }
       }
     }
@@ -1274,6 +1961,30 @@
     }
   }
 
+  function clearSearch(options = {}) {
+    const { restoreGroup = true, focusInput = false } = options;
+    if (els["app-search-input"]) {
+      els["app-search-input"].value = "";
+    }
+    state.searchQuery = "";
+    if (els["btn-search-clear"]) {
+      els["btn-search-clear"].hidden = true;
+    }
+    if (restoreGroup && state.preSearchGroup) {
+      const prev = state.preSearchGroup;
+      state.preSearchGroup = null;
+      selectGroup(prev);
+    } else {
+      state.preSearchGroup = null;
+    }
+    if (state.boardApps) {
+      renderBoardApps(state.boardApps);
+    }
+    if (focusInput && els["app-search-input"]) {
+      els["app-search-input"].focus();
+    }
+  }
+
   function setupTabs() {
     const tablist = els["app-tablist"];
     if (!tablist) return;
@@ -1281,6 +1992,9 @@
 
     for (const tab of tabs) {
       tab.addEventListener("click", () => {
+        if (!state.searchQuery) {
+          state.preSearchGroup = null;
+        }
         selectGroup(tab.dataset.group);
       });
     }
@@ -1384,6 +2098,208 @@
     }
   }
 
+  /* ==================== 画布触控微交互叠层（#mirror-fx-canvas） ==================== */
+  function getPineaDeckHotspotHint(x, y) {
+    if (getCurrentForegroundApp() !== "pinea_deck") return "";
+    if (y < 48 && x < 588) return "顶栏切视图";
+    if (x >= 588 && y < 48) return "设置齿轮";
+    if (x >= 10 && x <= 314 && y >= 270 && y <= 468) return "切换网卡";
+    return "";
+  }
+
+  function updateCoordHud(prefix, x, y) {
+    const coordEl = pickEl("mirror-coord-text", "mirror-pointer-pos");
+    if (!coordEl) return;
+    if (x === null || y === null) {
+      coordEl.textContent = prefix;
+      return;
+    }
+    const hotspot = getPineaDeckHotspotHint(x, y);
+    coordEl.textContent = hotspot
+      ? `${prefix} ${x}, ${y} · ${hotspot}`
+      : `${prefix} ${x}, ${y}`;
+  }
+
+  function clearFxCanvas() {
+    const fxCanvas = els["mirror-fx-canvas"];
+    if (!fxCanvas) return;
+    const ctx = fxCanvas.getContext("2d");
+    if (ctx) {
+      ctx.clearRect(0, 0, fxCanvas.width, fxCanvas.height);
+    }
+  }
+
+  function stopFxLoop() {
+    if (state.fx.rafId) {
+      cancelAnimationFrame(state.fx.rafId);
+      state.fx.rafId = 0;
+    }
+    state.fx.pointerDown = false;
+    state.fx.ripples = [];
+    state.fx.trail = [];
+    state.fx.fadeOutStartTs = 0;
+    clearFxCanvas();
+  }
+
+  function renderFxFrame(now) {
+    const fxCanvas = els["mirror-fx-canvas"];
+    if (!fxCanvas) {
+      state.fx.rafId = 0;
+      return;
+    }
+    const ctx = fxCanvas.getContext("2d");
+    if (!ctx) {
+      state.fx.rafId = 0;
+      return;
+    }
+
+    ctx.clearRect(0, 0, fxCanvas.width, fxCanvas.height);
+    const fx = state.fx;
+    const reduced = prefersReducedMotion();
+
+    if (reduced) {
+      if (fx.pointerDown) {
+        const heldMs = now - fx.downTs;
+        const isLong = heldMs >= FX_LONG_PRESS_MS;
+        ctx.beginPath();
+        ctx.arc(fx.x, fx.y, isLong ? 12 : 8, 0, Math.PI * 2);
+        ctx.fillStyle = isLong ? "rgba(251, 191, 36, 0.38)" : "rgba(56, 189, 248, 0.38)";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = isLong ? "#FBBF24" : "#38BDF8";
+        ctx.stroke();
+        fx.rafId = requestAnimationFrame(renderFxFrame);
+      } else {
+        fx.rafId = 0;
+      }
+      return;
+    }
+
+    let fadeFactor = 1;
+    if (!fx.pointerDown && fx.fadeOutStartTs > 0) {
+      const elapsed = now - fx.fadeOutStartTs;
+      if (elapsed >= FX_FADE_OUT_MS) {
+        fx.trail = [];
+        fx.fadeOutStartTs = 0;
+        fadeFactor = 0;
+      } else {
+        fadeFactor = 1 - elapsed / FX_FADE_OUT_MS;
+      }
+    }
+
+    // 拖拽 18 点渐隐轨迹
+    if (fx.trail.length >= 2 && fadeFactor > 0) {
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (let i = 1; i < fx.trail.length; i += 1) {
+        const p0 = fx.trail[i - 1];
+        const p1 = fx.trail[i];
+        const ageAlpha = Math.max(0, 1 - (now - p1.ts) / 420);
+        const posRatio = i / fx.trail.length;
+        const alpha = ageAlpha * posRatio * 0.72 * fadeFactor;
+        if (alpha <= 0.02) continue;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.lineWidth = 2 + posRatio * 3.5;
+        ctx.strokeStyle = `rgba(56, 189, 248, ${alpha.toFixed(3)})`;
+        ctx.stroke();
+      }
+    }
+
+    // 点击青色扩散涟漪
+    const nextRipples = [];
+    for (const r of fx.ripples) {
+      const progress = (now - r.startTs) / r.durationMs;
+      if (progress >= 1) continue;
+      nextRipples.push(r);
+      const radius = 8 + progress * 34;
+      const alpha = (1 - progress) * 0.78;
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, radius, 0, Math.PI * 2);
+      ctx.lineWidth = 2.2 * (1 - progress * 0.4);
+      ctx.strokeStyle = `rgba(56, 189, 248, ${alpha.toFixed(3)})`;
+      ctx.stroke();
+    }
+    fx.ripples = nextRipples;
+
+    // 按住中心点与 >350ms 琥珀色长按光环
+    if (fx.pointerDown || (fx.fadeOutStartTs > 0 && fadeFactor > 0)) {
+      const heldMs = now - fx.downTs;
+      const isLong = fx.pointerDown && heldMs >= FX_LONG_PRESS_MS;
+      const baseAlpha = fx.pointerDown ? 1 : fadeFactor;
+
+      if (isLong) {
+        const pulse = 0.5 + 0.5 * Math.sin((heldMs - FX_LONG_PRESS_MS) / 140);
+        ctx.beginPath();
+        ctx.arc(fx.x, fx.y, 20 + pulse * 5, 0, Math.PI * 2);
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = `rgba(251, 191, 36, ${(0.88 * baseAlpha).toFixed(3)})`;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(fx.x, fx.y, 12, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(251, 191, 36, ${(0.24 * baseAlpha).toFixed(3)})`;
+        ctx.fill();
+      }
+
+      ctx.beginPath();
+      ctx.arc(fx.x, fx.y, 6, 0, Math.PI * 2);
+      ctx.fillStyle = isLong
+        ? `rgba(251, 191, 36, ${(0.95 * baseAlpha).toFixed(3)})`
+        : `rgba(56, 189, 248, ${(0.92 * baseAlpha).toFixed(3)})`;
+      ctx.fill();
+    }
+
+    const stillActive =
+      fx.pointerDown || fx.ripples.length > 0 || (fx.fadeOutStartTs > 0 && fadeFactor > 0);
+    if (stillActive) {
+      fx.rafId = requestAnimationFrame(renderFxFrame);
+    } else {
+      fx.rafId = 0;
+      ctx.clearRect(0, 0, fxCanvas.width, fxCanvas.height);
+    }
+  }
+
+  function ensureFxLoop() {
+    if (!state.fx.rafId && els["mirror-fx-canvas"]) {
+      state.fx.rafId = requestAnimationFrame(renderFxFrame);
+    }
+  }
+
+  function fxPointerDown(x, y) {
+    const now = performance.now();
+    state.fx.pointerDown = true;
+    state.fx.downTs = now;
+    state.fx.fadeOutStartTs = 0;
+    state.fx.x = x;
+    state.fx.y = y;
+    state.fx.trail = [{ x, y, ts: now }];
+    if (!prefersReducedMotion()) {
+      state.fx.ripples.push({ x, y, startTs: now, durationMs: 420 });
+    }
+    ensureFxLoop();
+  }
+
+  function fxPointerMove(x, y) {
+    if (!state.fx.pointerDown) return;
+    const now = performance.now();
+    state.fx.x = x;
+    state.fx.y = y;
+    state.fx.trail.push({ x, y, ts: now });
+    if (state.fx.trail.length > FX_MAX_TRAIL_POINTS) {
+      state.fx.trail.shift();
+    }
+    ensureFxLoop();
+  }
+
+  function fxPointerUp() {
+    if (!state.fx.pointerDown) return;
+    state.fx.pointerDown = false;
+    state.fx.fadeOutStartTs = prefersReducedMotion() ? 0 : performance.now();
+    ensureFxLoop();
+  }
+
   /* ==================== 远程实时屏幕与浏览器触控 ==================== */
   function setMirrorPill(tone, text) {
     const pill = els["mirror-state-pill"];
@@ -1392,27 +2308,119 @@
     pill.textContent = text;
   }
 
-  function showMirrorOverlay(text, showResumeBtn = false) {
+  function setMirrorLiveDot(mode) {
+    const dot = els["mirror-live-dot"];
+    if (!dot) return;
+    dot.className = `live-dot ${mode}`;
+  }
+
+  function setMirrorStatsText(text) {
+    const metaChip = pickEl("mirror-meta-chip", "mirror-metrics-chip");
+    if (metaChip) metaChip.textContent = text;
+    if (els["mirror-hud-stats"]) els["mirror-hud-stats"].textContent = text;
+  }
+
+  function showMirrorOverlay(text, showReconnectBtn = false) {
     if (els["mirror-overlay"]) els["mirror-overlay"].hidden = false;
     if (els["mirror-overlay-text"]) els["mirror-overlay-text"].textContent = text;
-    if (els["btn-mirror-resume"]) els["btn-mirror-resume"].hidden = !showResumeBtn;
+    const retryBtn = pickEl("btn-mirror-reconnect-overlay", "btn-mirror-resume");
+    if (retryBtn) retryBtn.hidden = !showReconnectBtn;
   }
 
   function hideMirrorOverlay() {
     if (els["mirror-overlay"]) els["mirror-overlay"].hidden = true;
   }
 
-  function updateMirrorPresetButtons() {
+  function getMirrorPresetButtons() {
+    const newBtns = document.querySelectorAll("button[data-mirror-fps][data-mirror-quality]");
+    if (newBtns.length > 0) return Array.from(newBtns);
     const group = els["mirror-preset-group"];
-    if (!group) return;
-    for (const btn of group.querySelectorAll(".mirror-preset-btn")) {
-      const fps = Number(btn.dataset.fps);
-      const quality = Number(btn.dataset.quality);
+    if (group) return Array.from(group.querySelectorAll(".mirror-preset-btn"));
+    return [];
+  }
+
+  function readPresetButtonValues(btn) {
+    const fps = Number(btn.dataset.mirrorFps ?? btn.dataset.fps);
+    const quality = Number(btn.dataset.mirrorQuality ?? btn.dataset.quality);
+    return { fps, quality };
+  }
+
+  function updateMirrorPresetButtons() {
+    for (const btn of getMirrorPresetButtons()) {
+      const { fps, quality } = readPresetButtonValues(btn);
       const active = fps === state.mirror.fps && quality === state.mirror.quality;
-      btn.classList.toggle("btn-primary", active);
-      btn.classList.toggle("btn-secondary", !active);
+      btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     }
+  }
+
+  function updateMirrorZoomUI() {
+    const zoomed = state.mirror.zoom === 1.5;
+    if (els["command-deck"]) {
+      els["command-deck"].classList.toggle("is-mirror-zoomed", zoomed);
+    }
+    const btn1x = els["btn-mirror-zoom-1x"];
+    const btn15x = els["btn-mirror-zoom-15x"];
+    if (btn1x) {
+      btn1x.setAttribute("aria-pressed", !zoomed ? "true" : "false");
+      btn1x.classList.toggle("is-active", !zoomed);
+    }
+    if (btn15x) {
+      btn15x.setAttribute("aria-pressed", zoomed ? "true" : "false");
+      btn15x.classList.toggle("is-active", zoomed);
+    }
+  }
+
+  function isMirrorFullscreen() {
+    const wrap = els["mirror-stage-wrap"];
+    if (!wrap) return false;
+    return (
+      document.fullscreenElement === wrap
+      || wrap.classList.contains("is-fullscreen-fallback")
+    );
+  }
+
+  function syncFullscreenButtonState() {
+    const btn = els["btn-mirror-fullscreen"];
+    if (!btn) return;
+    const active = isMirrorFullscreen();
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+    btn.classList.toggle("is-active", active);
+    btn.textContent = active ? "退出全屏" : "全屏";
+  }
+
+  async function exitMirrorFullscreen() {
+    const wrap = els["mirror-stage-wrap"];
+    if (!wrap) return;
+    if (document.fullscreenElement === wrap && typeof document.exitFullscreen === "function") {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // 忽略退出异常
+      }
+    }
+    wrap.classList.remove("is-fullscreen-fallback");
+    syncFullscreenButtonState();
+  }
+
+  async function toggleMirrorFullscreen() {
+    const wrap = els["mirror-stage-wrap"];
+    if (!wrap) return;
+    if (isMirrorFullscreen()) {
+      await exitMirrorFullscreen();
+      return;
+    }
+    if (typeof wrap.requestFullscreen === "function") {
+      try {
+        await wrap.requestFullscreen();
+        syncFullscreenButtonState();
+        return;
+      } catch {
+        // 回退至 CSS 全屏沉浸态
+      }
+    }
+    wrap.classList.add("is-fullscreen-fallback");
+    syncFullscreenButtonState();
   }
 
   function buildMirrorWsUrl() {
@@ -1431,9 +2439,11 @@
     }
   }
 
-  async function drawMirrorBlob(blob) {
+  async function drawMirrorBlob(blob, activeWs) {
     const canvas = els["mirror-canvas"];
     if (!canvas) return;
+    if (state.mirror.ws !== activeWs || !state.mirror.connected) return;
+
     state.mirror.lastBlob = blob;
     if (state.mirror.rendering) {
       state.mirror.pendingBlob = blob;
@@ -1446,76 +2456,139 @@
       if (typeof createImageBitmap === "function") {
         const bitmap = await createImageBitmap(blob);
         try {
+          // 断连竞态防线：异步解码完成后再次校验当前连接仍然有效
+          if (state.mirror.ws !== activeWs || !state.mirror.connected) return;
           ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
         } finally {
           if (typeof bitmap.close === "function") bitmap.close();
         }
       }
-      hideMirrorOverlay();
+      if (state.mirror.ws === activeWs && state.mirror.connected) {
+        hideMirrorOverlay();
+      }
     } catch {
       // 忽略偶发损坏帧，等待下一帧覆盖
     } finally {
       state.mirror.rendering = false;
-      if (state.mirror.pendingBlob) {
+      if (state.mirror.pendingBlob && state.mirror.ws === activeWs && state.mirror.connected) {
         const nextBlob = state.mirror.pendingBlob;
         state.mirror.pendingBlob = null;
-        void drawMirrorBlob(nextBlob);
+        void drawMirrorBlob(nextBlob, activeWs);
+      } else {
+        state.mirror.pendingBlob = null;
       }
     }
   }
 
   function handleMirrorStatusMessage(msg) {
+    const prevState = state.mirror.lastServerState;
     const st = String(msg.state || "idle");
+    state.mirror.lastServerState = st;
+
     const fps = toFiniteNumber(msg.fps) ?? 0;
     const kbps = toFiniteNumber(msg.kbps) ?? 0;
     const viewers = toFiniteNumber(msg.viewers) ?? 0;
     const osdActive = Boolean(msg.osd_active);
     const text = String(msg.message || "");
 
-    if (els["mirror-status-msg"] && text) {
-      els["mirror-status-msg"].textContent = text;
+    // 多标签档位双向同步
+    const serverFps = toFiniteNumber(msg.target_fps);
+    const serverQuality = toFiniteNumber(msg.quality);
+    if (
+      serverFps !== null
+      && serverQuality !== null
+      && (serverFps !== state.mirror.fps || serverQuality !== state.mirror.quality)
+    ) {
+      state.mirror.fps = serverFps;
+      state.mirror.quality = serverQuality;
+      updateMirrorPresetButtons();
+      saveMirrorPreset(serverFps, serverQuality);
     }
-    if (els["mirror-osd-tag"]) {
-      els["mirror-osd-tag"].textContent = osdActive ? "OSD 层：已叠加" : "OSD 层：未激活";
+    const targetFps = serverFps ?? state.mirror.fps;
+
+    const hintEl = pickEl("mirror-hint", "mirror-status-msg");
+    if (hintEl && text) {
+      hintEl.textContent = text;
     }
-    if (els["mirror-viewers-tag"]) {
-      els["mirror-viewers-tag"].textContent = `观看端：${viewers}`;
+    const osdEl = pickEl("mirror-osd-badge", "mirror-osd-tag");
+    if (osdEl) {
+      osdEl.textContent = osdActive ? "OSD 层：已叠加" : "OSD 层：未激活";
+    }
+    const viewersEl = pickEl("mirror-viewers-badge", "mirror-viewers-tag");
+    if (viewersEl) {
+      viewersEl.textContent = `观看端：${viewers}`;
     }
 
     if (st === "streaming") {
-      setMirrorPill("pill-ok", "投屏中");
-      if (els["mirror-metrics-chip"]) {
-        els["mirror-metrics-chip"].textContent = `${fps.toFixed(1)} FPS · ${kbps.toFixed(0)} KB/s · ${state.mirror.fps}fps 档`;
+      const staticIdle = Boolean(msg.static_idle) || (fps === 0 && kbps === 0);
+      if (staticIdle) {
+        setMirrorPill("pill-cyan", "已连接 · 静止省流");
+        setMirrorLiveDot("dot-cyan");
+        setMirrorStatsText(`静止省流 · 0 KB/s · ${targetFps}fps 档`);
+      } else {
+        setMirrorPill("pill-ok", "投屏中");
+        setMirrorLiveDot("dot-ok");
+        setMirrorStatsText(`${fps.toFixed(1)} FPS · ${kbps.toFixed(0)} KB/s · ${targetFps}fps 档`);
       }
       if (state.mirror.lastBlob) {
         hideMirrorOverlay();
       }
+      if (prevState === "switching") {
+        hideMirrorSwitchBanner();
+        // 反向联动：投屏侦测到应用切换完成后防抖 600ms 刷新前台状态与应用高亮
+        clearTimeout(state.mirror.switchSyncTimer);
+        state.mirror.switchSyncTimer = setTimeout(() => {
+          state.mirror.switchSyncTimer = null;
+          if (!state.busyAction) {
+            void refreshBoardStatus({ syncAppsOnChange: true });
+          }
+        }, 600);
+      }
     } else if (st === "switching") {
       setMirrorPill("pill-warn", "切换中");
-      if (els["mirror-metrics-chip"]) {
-        els["mirror-metrics-chip"].textContent = "板端应用切换中…";
-      }
+      setMirrorLiveDot("dot-warn");
+      setMirrorStatsText("板端应用切换中…");
+      // 保留最后一帧画面不黑屏遮罩，仅顶部浮现非阻塞切换横幅
+      showMirrorSwitchBanner(text || "板端应用切换中…");
     } else if (st === "connecting" || st === "reconnecting") {
       setMirrorPill("pill-warn", st === "connecting" ? "连接中" : "重连中");
+      setMirrorLiveDot("dot-warn");
       showMirrorOverlay(text || "正在连接松果 CAM 屏幕流…", false);
     } else if (st === "error") {
       setMirrorPill("pill-danger", "连接异常");
+      setMirrorLiveDot("dot-danger");
       showMirrorOverlay(text || "投屏连接异常，请检查板端状态", true);
     }
   }
 
-  function disconnectMirror(reasonText = "已关闭", { markSleeping = false } = {}) {
+  function clearMirrorReconnectTimer() {
+    clearTimeout(state.mirror.reconnectTimer);
+    state.mirror.reconnectTimer = null;
+  }
+
+  function disconnectMirror(reasonText = "已关闭", { markSleeping = false, manual = true } = {}) {
     clearTimeout(state.mirror.hiddenTimer);
     state.mirror.hiddenTimer = null;
+    clearMirrorReconnectTimer();
+    clearTimeout(state.mirror.switchSyncTimer);
+    state.mirror.switchSyncTimer = null;
+    stopFxLoop();
+
     if (state.mirror.pointerActive) {
       sendMirrorWsJson({ type: "touch", action: "up" });
       state.mirror.pointerActive = false;
       state.mirror.pointerId = null;
     }
+
+    state.mirror.manualDisconnect = manual;
     const ws = state.mirror.ws;
     state.mirror.ws = null;
     state.mirror.connected = false;
     state.mirror.sleeping = markSleeping;
+    state.mirror.lastServerState = "idle";
+    state.mirror.pendingBlob = null;
+    hideMirrorSwitchBanner();
+
     if (ws) {
       try {
         ws.onopen = null;
@@ -1527,30 +2600,49 @@
         // 忽略关闭阶段异常
       }
     }
+
+    const viewersEl = pickEl("mirror-viewers-badge", "mirror-viewers-tag");
     if (markSleeping) {
       setMirrorPill("pill-warn", "已休眠");
-      if (els["mirror-metrics-chip"]) els["mirror-metrics-chip"].textContent = "后台已休眠 · 0% 板端开销";
-      showMirrorOverlay(reasonText || "标签页切到后台已自动休眠，点击恢复投屏", true);
+      setMirrorLiveDot("dot-warn");
+      setMirrorStatsText("后台已休眠 · 0% 板端开销");
+      showMirrorOverlay(reasonText || "标签页切到后台已自动休眠，切回前台自动唤醒", true);
     } else {
       setMirrorPill("pill-muted", "已关闭");
-      if (els["mirror-metrics-chip"]) els["mirror-metrics-chip"].textContent = "按需开启 · 零常驻开销";
-      if (els["mirror-viewers-tag"]) els["mirror-viewers-tag"].textContent = "观看端：0";
+      setMirrorLiveDot("dot-muted");
+      setMirrorStatsText("按需开启 · 零常驻开销");
+      if (viewersEl) viewersEl.textContent = "观看端：0";
       showMirrorOverlay(reasonText || "远程屏幕已断开", true);
     }
   }
 
-  function connectMirror() {
+  function connectMirror({ isRetry = false } = {}) {
     if (!state.mirror.expanded) return;
-    disconnectMirror("正在建立投屏连接…", { markSleeping: false });
+    if (!isRetry) {
+      state.mirror.reconnectAttempts = 0;
+    }
+    disconnectMirror("正在建立投屏连接…", { markSleeping: false, manual: false });
+    // 清空历史帧缓存，避免重连首帧到达前截图下载过期旧帧
+    state.mirror.lastBlob = null;
+    state.mirror.pendingBlob = null;
     state.mirror.sleeping = false;
-    setMirrorPill("pill-warn", "连接中");
-    showMirrorOverlay("正在通过本机 SSH 拉起板端屏幕流…", false);
+    state.mirror.manualDisconnect = false;
+
+    setMirrorPill("pill-warn", isRetry ? "重连中" : "连接中");
+    setMirrorLiveDot("dot-warn");
+    showMirrorOverlay(
+      isRetry
+        ? `正在自动重连松果 CAM 屏幕流（第 ${state.mirror.reconnectAttempts}/${MIRROR_RECONNECT_DELAYS_MS.length} 次）…`
+        : "正在通过本机 SSH 拉起板端屏幕流…",
+      false,
+    );
 
     let ws;
     try {
       ws = new WebSocket(buildMirrorWsUrl());
     } catch (err) {
       setMirrorPill("pill-danger", "连接失败");
+      setMirrorLiveDot("dot-danger");
       showMirrorOverlay(`无法创建 WebSocket：${err.message || err}`, true);
       return;
     }
@@ -1561,6 +2653,8 @@
     ws.onopen = () => {
       if (state.mirror.ws !== ws) return;
       state.mirror.connected = true;
+      state.mirror.reconnectAttempts = 0;
+      clearMirrorReconnectTimer();
       sendMirrorWsJson({
         type: "config",
         fps: state.mirror.fps,
@@ -1572,7 +2666,7 @@
     ws.onmessage = (event) => {
       if (state.mirror.ws !== ws) return;
       if (event.data instanceof Blob) {
-        void drawMirrorBlob(event.data);
+        void drawMirrorBlob(event.data, ws);
         return;
       }
       if (typeof event.data === "string") {
@@ -1592,6 +2686,7 @@
     ws.onerror = () => {
       if (state.mirror.ws !== ws) return;
       setMirrorPill("pill-danger", "连接异常");
+      setMirrorLiveDot("dot-danger");
     };
 
     ws.onclose = (event) => {
@@ -1600,28 +2695,69 @@
       state.mirror.connected = false;
       state.mirror.pointerActive = false;
       state.mirror.pointerId = null;
-      if (!state.mirror.expanded || state.mirror.sleeping) return;
-      const msg =
-        event.code === 1013
-          ? "远程屏幕观看人数已达上限，请关闭多余标签页后重试"
-          : "投屏通道已断开，点击重新连接";
-      setMirrorPill("pill-muted", "已断开");
-      showMirrorOverlay(msg, true);
+      state.mirror.pendingBlob = null;
+      stopFxLoop();
+
+      if (!state.mirror.expanded || state.mirror.sleeping || state.mirror.manualDisconnect) return;
+
+      if (event.code === 1013) {
+        setMirrorPill("pill-warn", "观众已满");
+        setMirrorLiveDot("dot-warn");
+        showMirrorOverlay("远程屏幕观看人数已达上限，请关闭多余标签页后重试", true);
+        return;
+      }
+      if (event.code === 1008) {
+        setMirrorPill("pill-danger", "校验拒绝");
+        setMirrorLiveDot("dot-danger");
+        showMirrorOverlay("安全校验未通过，请通过本机回环地址访问工作台", true);
+        return;
+      }
+
+      if (state.mirror.reconnectAttempts < MIRROR_RECONNECT_DELAYS_MS.length) {
+        const delayMs = MIRROR_RECONNECT_DELAYS_MS[state.mirror.reconnectAttempts];
+        state.mirror.reconnectAttempts += 1;
+        setMirrorPill("pill-warn", "等待重连");
+        setMirrorLiveDot("dot-warn");
+        showMirrorOverlay(
+          `投屏通道已断开，${Math.round(delayMs / 1000)}s 后自动重连（第 ${state.mirror.reconnectAttempts}/${MIRROR_RECONNECT_DELAYS_MS.length} 次）…`,
+          true,
+        );
+        clearMirrorReconnectTimer();
+        state.mirror.reconnectTimer = setTimeout(() => {
+          state.mirror.reconnectTimer = null;
+          if (state.mirror.expanded && !state.mirror.sleeping && !state.mirror.manualDisconnect) {
+            connectMirror({ isRetry: true });
+          }
+        }, delayMs);
+        return;
+      }
+
+      setMirrorPill("pill-danger", "已断开");
+      setMirrorLiveDot("dot-danger");
+      showMirrorOverlay("多次自动重连未成功，请确认松果 CAM 在线后点击重连", true);
     };
   }
 
   function setMirrorExpanded(expanded) {
     state.mirror.expanded = expanded;
     if (els["mirror-panel-body"]) els["mirror-panel-body"].hidden = !expanded;
+    if (els["command-deck"]) {
+      els["command-deck"].classList.toggle("is-mirror-open", expanded);
+    }
     if (els["btn-mirror-toggle"]) {
       els["btn-mirror-toggle"].setAttribute("aria-expanded", expanded ? "true" : "false");
       els["btn-mirror-toggle"].textContent = expanded ? "收起远程屏幕" : "展开远程屏幕";
     }
     if (expanded) {
       updateMirrorPresetButtons();
+      updateMirrorZoomUI();
       connectMirror();
     } else {
-      disconnectMirror("已收起远程屏幕", { markSleeping: false });
+      if (isMirrorFullscreen()) {
+        void exitMirrorFullscreen();
+      }
+      resetFuncLongArm();
+      disconnectMirror("已收起远程屏幕", { markSleeping: false, manual: true });
     }
   }
 
@@ -1637,7 +2773,9 @@
   function triggerBlobDownload(blob) {
     const now = new Date();
     const pad = (n) => String(n).padStart(2, "0");
-    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const stamp =
+      `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`
+      + `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -1649,14 +2787,16 @@
   }
 
   async function handleMirrorSnapshot() {
+    if (!state.boardOnline || state.mirror.snapshotBusy) return;
     if (state.mirror.connected && state.mirror.lastBlob) {
       triggerBlobDownload(state.mirror.lastBlob);
       notify("ok", "已保存当前实时屏幕截图");
-      appendLog("ok", "已下载当前远程屏幕截图");
       return;
     }
     const btn = els["btn-mirror-snapshot"];
-    if (btn) btn.disabled = true;
+    state.mirror.snapshotBusy = true;
+    const restoreBtn = beginButtonBusy(btn, "截图中…");
+    updateActionAvailability();
     try {
       const resp = await fetch("/api/board/mirror/snapshot?quality=80", {
         headers: { Accept: "image/jpeg" },
@@ -1674,41 +2814,181 @@
       const blob = await resp.blob();
       triggerBlobDownload(blob);
       notify("ok", "已抓取并保存板端屏幕截图");
-      appendLog("ok", "已抓取单帧板端截图");
     } catch (err) {
       notify("error", `截屏失败：${err.message || err}`);
-      appendLog("error", `板端截屏失败：${err.message || err}`);
     } finally {
-      if (btn) btn.disabled = false;
+      restoreBtn();
+      state.mirror.snapshotBusy = false;
+      updateActionAvailability();
+    }
+  }
+
+  /* ==================== Func 按键：短按 + 长按两段确认与 2.1s 进度条 ==================== */
+  function setFuncLongLabel(text, kbdText = "") {
+    const btn = els["btn-func-long"];
+    if (!btn) return;
+    const labelSpan = document.createElement("span");
+    labelSpan.textContent = text;
+    if (kbdText) {
+      const kbd = document.createElement("kbd");
+      kbd.textContent = kbdText;
+      btn.replaceChildren(labelSpan, kbd);
+    } else {
+      btn.replaceChildren(labelSpan);
+    }
+  }
+
+  function resetFuncLongArm() {
+    clearTimeout(state.mirror.funcArmTimer);
+    clearInterval(state.mirror.funcArmTickTimer);
+    state.mirror.funcArmTimer = null;
+    state.mirror.funcArmTickTimer = null;
+    state.mirror.funcArmEndsAt = 0;
+
+    if (state.mirror.funcLongPhase === "armed") {
+      state.mirror.funcLongPhase = "idle";
+      const btn = els["btn-func-long"];
+      if (btn) {
+        btn.classList.remove("is-armed");
+        setFuncLongLabel("Func 长按退出", "⇧F");
+      }
+    }
+  }
+
+  function armFuncLong() {
+    const btn = els["btn-func-long"];
+    if (!btn || !state.boardOnline || state.mirror.funcBusy) return;
+    resetFuncLongArm();
+
+    state.mirror.funcLongPhase = "armed";
+    state.mirror.funcArmEndsAt = Date.now() + FUNC_ARM_TIMEOUT_MS;
+    btn.classList.add("is-armed");
+
+    const updateCountdown = () => {
+      const remMs = Math.max(0, state.mirror.funcArmEndsAt - Date.now());
+      const sec = Math.max(1, Math.ceil(remMs / 1000));
+      setFuncLongLabel(`再次点击确认退出 (${sec}s)`);
+    };
+    updateCountdown();
+    announce("已进入 Func 长按确认态，3.5 秒内再次点击确认退出当前应用");
+
+    state.mirror.funcArmTickTimer = setInterval(updateCountdown, 250);
+    state.mirror.funcArmTimer = setTimeout(() => {
+      resetFuncLongArm();
+    }, FUNC_ARM_TIMEOUT_MS);
+  }
+
+  async function executeFuncLongHold() {
+    const btn = els["btn-func-long"];
+    clearTimeout(state.mirror.funcArmTimer);
+    clearInterval(state.mirror.funcArmTickTimer);
+    state.mirror.funcArmTimer = null;
+    state.mirror.funcArmTickTimer = null;
+    state.mirror.funcLongPhase = "holding";
+    state.mirror.funcBusy = true;
+
+    if (btn) {
+      btn.classList.remove("is-armed");
+      btn.classList.add("is-holding");
+      btn.style.setProperty("--hold-progress", "0%");
+    }
+    updateActionAvailability();
+
+    const startTs = performance.now();
+    const animateHold = (now) => {
+      if (state.mirror.funcLongPhase !== "holding") return;
+      const elapsed = now - startTs;
+      const ratio = Math.min(1, elapsed / FUNC_HOLD_DURATION_MS);
+      const remSec = Math.max(0, (FUNC_HOLD_DURATION_MS - elapsed) / 1000);
+      if (btn) {
+        btn.style.setProperty("--hold-progress", `${(ratio * 100).toFixed(1)}%`);
+        setFuncLongLabel(`长按 Func 中… ${remSec.toFixed(1)}s`);
+      }
+      if (ratio < 1) {
+        state.mirror.funcHoldRaf = requestAnimationFrame(animateHold);
+      } else {
+        state.mirror.funcHoldRaf = 0;
+      }
+    };
+    state.mirror.funcHoldRaf = requestAnimationFrame(animateHold);
+
+    let sendOk = false;
+    try {
+      if (state.mirror.connected && sendMirrorWsJson({ type: "key", mode: "long" })) {
+        appendLog("info", "已发送 Func 长按（2.1s 退出）");
+        sendOk = true;
+      } else {
+        await apiRequest("/api/board/input/key", {
+          method: "POST",
+          body: { mode: "long" },
+          timeoutMs: 12000,
+        });
+        appendLog("info", "已发送 Func 长按（单次注入）");
+        sendOk = true;
+      }
+    } catch (err) {
+      notify("error", `Func 按键注入失败：${err.message || err}`);
+    }
+
+    const remainingHoldMs = Math.max(0, FUNC_HOLD_DURATION_MS - (performance.now() - startTs));
+    clearTimeout(state.mirror.funcHoldFinishTimer);
+    state.mirror.funcHoldFinishTimer = setTimeout(() => {
+      if (state.mirror.funcHoldRaf) {
+        cancelAnimationFrame(state.mirror.funcHoldRaf);
+        state.mirror.funcHoldRaf = 0;
+      }
+      state.mirror.funcLongPhase = "idle";
+      state.mirror.funcBusy = false;
+      if (btn) {
+        btn.classList.remove("is-holding");
+        btn.style.setProperty("--hold-progress", "0%");
+        setFuncLongLabel("Func 长按退出", "⇧F");
+      }
+      updateActionAvailability();
+
+      if (sendOk) {
+        setTimeout(() => {
+          waitForForegroundConvergence("launcher");
+        }, 800);
+      }
+    }, remainingHoldMs + 150);
+  }
+
+  function handleFuncLongClick() {
+    if (!state.boardOnline || state.mirror.funcBusy) return;
+    if (state.mirror.funcLongPhase === "armed") {
+      void executeFuncLongHold();
+    } else if (state.mirror.funcLongPhase === "idle") {
+      armFuncLong();
     }
   }
 
   async function handleFuncKey(mode) {
-    if (state.mirror.funcBusy) return;
+    if (mode === "long") {
+      handleFuncLongClick();
+      return;
+    }
+    if (!state.boardOnline || state.mirror.funcBusy) return;
     state.mirror.funcBusy = true;
-    if (els["btn-func-short"]) els["btn-func-short"].disabled = true;
-    if (els["btn-func-long"]) els["btn-func-long"].disabled = true;
-    const cooldownMs = mode === "long" ? 2300 : 250;
+    updateActionAvailability();
     try {
-      if (state.mirror.connected && sendMirrorWsJson({ type: "key", mode })) {
-        appendLog("info", mode === "long" ? "已发送 Func 长按（2.1s 退出）" : "已发送 Func 短按");
+      if (state.mirror.connected && sendMirrorWsJson({ type: "key", mode: "short" })) {
+        appendLog("info", "已发送 Func 短按");
       } else {
         await apiRequest("/api/board/input/key", {
           method: "POST",
-          body: { mode },
+          body: { mode: "short" },
           timeoutMs: 12000,
         });
-        appendLog("info", mode === "long" ? "已发送 Func 长按（单次注入）" : "已发送 Func 短按（单次注入）");
+        appendLog("info", "已发送 Func 短按（单次注入）");
       }
     } catch (err) {
       notify("error", `Func 按键注入失败：${err.message || err}`);
-      appendLog("error", `Func 按键注入失败：${err.message || err}`);
     } finally {
       setTimeout(() => {
         state.mirror.funcBusy = false;
-        if (els["btn-func-short"]) els["btn-func-short"].disabled = false;
-        if (els["btn-func-long"]) els["btn-func-long"].disabled = false;
-      }, cooldownMs);
+        updateActionAvailability();
+      }, 250);
     }
   }
 
@@ -1728,12 +3008,13 @@
     }
     if (els["btn-mirror-reconnect"]) {
       els["btn-mirror-reconnect"].addEventListener("click", () => {
-        connectMirror();
+        connectMirror({ isRetry: false });
       });
     }
-    if (els["btn-mirror-resume"]) {
-      els["btn-mirror-resume"].addEventListener("click", () => {
-        connectMirror();
+    const overlayReconnectBtn = pickEl("btn-mirror-reconnect-overlay", "btn-mirror-resume");
+    if (overlayReconnectBtn) {
+      overlayReconnectBtn.addEventListener("click", () => {
+        connectMirror({ isRetry: false });
       });
     }
     if (els["btn-mirror-snapshot"]) {
@@ -1748,26 +3029,65 @@
     }
     if (els["btn-func-long"]) {
       els["btn-func-long"].addEventListener("click", () => {
-        void handleFuncKey("long");
+        handleFuncLongClick();
+      });
+    }
+    if (els["btn-mirror-home"]) {
+      els["btn-mirror-home"].addEventListener("click", () => {
+        void handleStopForeground(els["btn-mirror-home"]);
+      });
+    }
+    if (els["chk-mirror-auto-open"]) {
+      els["chk-mirror-auto-open"].addEventListener("change", (event) => {
+        state.mirror.autoOpen = Boolean(event.target.checked);
+        storageSet(STORAGE_KEY_AUTO_OPEN, state.mirror.autoOpen ? "true" : "false");
       });
     }
 
-    const presetGroup = els["mirror-preset-group"];
-    if (presetGroup) {
-      for (const btn of presetGroup.querySelectorAll(".mirror-preset-btn")) {
-        btn.addEventListener("click", () => {
-          const fps = Number(btn.dataset.fps);
-          const quality = Number(btn.dataset.quality);
-          if (!Number.isFinite(fps) || !Number.isFinite(quality)) return;
-          state.mirror.fps = fps;
-          state.mirror.quality = quality;
-          updateMirrorPresetButtons();
-          if (state.mirror.connected) {
-            sendMirrorWsJson({ type: "config", fps, quality });
-            appendLog("info", `已切换远程屏幕档位：${fps}fps / Q${quality}`);
-          }
-        });
+    // 画幅缩放（1x / 1.5x）与全屏切换
+    if (els["btn-mirror-zoom-1x"]) {
+      els["btn-mirror-zoom-1x"].addEventListener("click", () => {
+        state.mirror.zoom = 1;
+        updateMirrorZoomUI();
+      });
+    }
+    if (els["btn-mirror-zoom-15x"]) {
+      els["btn-mirror-zoom-15x"].addEventListener("click", () => {
+        state.mirror.zoom = 1.5;
+        updateMirrorZoomUI();
+      });
+    }
+    if (els["btn-mirror-fullscreen"]) {
+      els["btn-mirror-fullscreen"].addEventListener("click", () => {
+        void toggleMirrorFullscreen();
+      });
+    }
+    document.addEventListener("fullscreenchange", syncFullscreenButtonState);
+
+    // 点击页面他处时自动复位 Func 长按武装态
+    document.addEventListener("pointerdown", (event) => {
+      if (state.mirror.funcLongPhase === "armed") {
+        const longBtn = els["btn-func-long"];
+        if (longBtn && !longBtn.contains(event.target)) {
+          resetFuncLongArm();
+        }
       }
+    });
+
+    // 帧率与画质档位热切换 + 本地记忆
+    for (const btn of getMirrorPresetButtons()) {
+      btn.addEventListener("click", () => {
+        const { fps, quality } = readPresetButtonValues(btn);
+        if (!Number.isFinite(fps) || !Number.isFinite(quality)) return;
+        state.mirror.fps = fps;
+        state.mirror.quality = quality;
+        saveMirrorPreset(fps, quality);
+        updateMirrorPresetButtons();
+        if (state.mirror.connected) {
+          sendMirrorWsJson({ type: "config", fps, quality });
+          appendLog("info", `已切换远程屏幕档位：${fps}fps / Q${quality}`);
+        }
+      });
     }
 
     canvas.addEventListener("pointerdown", (event) => {
@@ -1786,20 +3106,16 @@
           // 忽略非标准捕获环境
         }
       }
-      if (els["mirror-pointer-pos"]) {
-        els["mirror-pointer-pos"].textContent = `按下 ${x}, ${y}`;
-      }
+      fxPointerDown(x, y);
+      updateCoordHud("按下", x, y);
       sendMirrorWsJson({ type: "touch", action: "down", x, y });
     });
 
     canvas.addEventListener("pointermove", (event) => {
       const { x, y } = canvasEventToLogicalCoords(event);
-      if (els["mirror-pointer-pos"]) {
-        els["mirror-pointer-pos"].textContent = state.mirror.pointerActive
-          ? `拖拽 ${x}, ${y}`
-          : `坐标 ${x}, ${y}`;
-      }
+      updateCoordHud(state.mirror.pointerActive ? "拖拽" : "坐标", x, y);
       if (!state.mirror.pointerActive || event.pointerId !== state.mirror.pointerId) return;
+      fxPointerMove(x, y);
       const now = performance.now();
       if (x === state.mirror.lastMoveX && y === state.mirror.lastMoveY) return;
       if (now - state.mirror.lastMoveTs < MIRROR_MOVE_THROTTLE_MS) return;
@@ -1814,70 +3130,252 @@
       if (event && state.mirror.pointerId !== null && event.pointerId !== state.mirror.pointerId) return;
       state.mirror.pointerActive = false;
       state.mirror.pointerId = null;
+      fxPointerUp();
       sendMirrorWsJson({ type: "touch", action: "up" });
-      if (els["mirror-pointer-pos"]) {
-        els["mirror-pointer-pos"].textContent = "已抬起";
-      }
+      updateCoordHud("已抬起", null, null);
     };
 
     canvas.addEventListener("pointerup", releasePointer);
     canvas.addEventListener("pointercancel", releasePointer);
     canvas.addEventListener("lostpointercapture", releasePointer);
 
+    // 后台 5s 自动休眠 + 切回前台自动唤醒
     document.addEventListener("visibilitychange", () => {
       if (!state.mirror.expanded) return;
       if (document.hidden) {
         clearTimeout(state.mirror.hiddenTimer);
         state.mirror.hiddenTimer = setTimeout(() => {
           if (document.hidden && state.mirror.ws) {
-            disconnectMirror("标签页在后台已自动休眠，点击恢复实时投屏", { markSleeping: true });
+            disconnectMirror("标签页在后台已自动休眠，切回前台将自动恢复", {
+              markSleeping: true,
+              manual: true,
+            });
           }
         }, MIRROR_HIDDEN_SLEEP_MS);
       } else {
         clearTimeout(state.mirror.hiddenTimer);
         state.mirror.hiddenTimer = null;
+        if (state.mirror.sleeping && state.boardOnline) {
+          state.mirror.sleeping = false;
+          connectMirror({ isRetry: false });
+          notify("info", "已自动唤醒远程屏幕", { durationMs: 2500 });
+        }
       }
     });
 
     window.addEventListener("beforeunload", () => {
       if (state.mirror.ws) {
-        disconnectMirror("页面关闭", { markSleeping: false });
+        disconnectMirror("页面关闭", { markSleeping: false, manual: true });
       }
     });
   }
 
-  function bindEvents() {
-    els["btn-refresh"].addEventListener("click", async () => {
-      await withBoardAction("刷新板端状态与应用列表", async () => {
-        await Promise.all([fetchTelemetryOnce(), refreshBoardAll()]);
-        notify("info", "状态与板端应用列表已刷新");
-      });
-    });
+  /* ==================== 全局键盘快捷键（严格输入态防拦截） ==================== */
+  function isEditableTarget(target) {
+    if (!target || typeof target !== "object") return false;
+    const tag = String(target.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    return Boolean(target.isContentEditable);
+  }
 
-    els["btn-reboot"].addEventListener("click", () => handlePowerAction("reboot"));
-    els["btn-poweroff"].addEventListener("click", () => handlePowerAction("poweroff"));
-    els["btn-stop-fg"].addEventListener("click", handleStopForeground);
-    els["btn-deploy-deck"].addEventListener("click", handleDeployPineaDeck);
-    els["btn-cleanup-custom"].addEventListener("click", handleCleanupCustom);
+  function toggleLogDrawer(forceOpen = null) {
+    const drawer = els["log-drawer"];
+    const toggleBtn = pickEl("btn-log-toggle", "btn-toggle-log");
+    if (!drawer || !toggleBtn) return;
+    const shouldOpen = forceOpen === null ? drawer.hidden : Boolean(forceOpen);
+    drawer.hidden = !shouldOpen;
+    toggleBtn.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
+    toggleBtn.textContent = shouldOpen ? "收起日志" : "展开日志";
+  }
 
-    els["app-search-input"].addEventListener("input", (event) => {
-      state.searchQuery = event.target.value.trim();
-      if (state.boardApps) {
-        renderBoardApps(state.boardApps);
+  function setupGlobalShortcuts() {
+    document.addEventListener("keydown", (event) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+
+      // 搜索框内按 Esc 清空搜索并失焦
+      if (event.target === els["app-search-input"] && event.key === "Escape") {
+        event.preventDefault();
+        clearSearch({ restoreGroup: true });
+        els["app-search-input"].blur();
+        return;
+      }
+
+      // 弹窗打开时只响应 ? 开关快捷键速查表，其余交由原生 dialog 处理
+      if (anyModalOpen()) {
+        if (event.key === "?" && els["shortcut-dialog"] && els["shortcut-dialog"].open) {
+          event.preventDefault();
+          els["shortcut-dialog"].close();
+        }
+        return;
+      }
+
+      if (isEditableTarget(event.target)) return;
+
+      if (event.key === "Escape") {
+        if (isMirrorFullscreen()) {
+          event.preventDefault();
+          void exitMirrorFullscreen();
+          return;
+        }
+        if (state.mirror.funcLongPhase === "armed") {
+          event.preventDefault();
+          resetFuncLongArm();
+          return;
+        }
+        if (state.searchQuery) {
+          event.preventDefault();
+          clearSearch({ restoreGroup: true });
+          return;
+        }
+        if (els["log-drawer"] && !els["log-drawer"].hidden) {
+          event.preventDefault();
+          toggleLogDrawer(false);
+        }
+        return;
+      }
+
+      if (event.key === "?") {
+        event.preventDefault();
+        toggleShortcutDialog();
+        return;
+      }
+
+      if (event.key === "/" && !event.shiftKey) {
+        if (els["app-search-input"]) {
+          event.preventDefault();
+          els["app-search-input"].focus();
+          els["app-search-input"].select();
+        }
+        return;
+      }
+
+      const lower = event.key.toLowerCase();
+      if (lower === "m" && !event.shiftKey) {
+        event.preventDefault();
+        setMirrorExpanded(!state.mirror.expanded);
+        return;
+      }
+
+      if (lower === "f" && event.shiftKey) {
+        if (state.boardOnline) {
+          event.preventDefault();
+          handleFuncLongClick();
+        }
+        return;
+      }
+
+      if (lower === "f" && !event.shiftKey) {
+        if (state.mirror.expanded && state.mirror.connected && state.boardOnline) {
+          event.preventDefault();
+          void handleFuncKey("short");
+        }
+        return;
+      }
+
+      if (lower === "s" && !event.shiftKey) {
+        if (state.boardOnline) {
+          event.preventDefault();
+          void handleMirrorSnapshot();
+        }
+        return;
+      }
+
+      if (lower === "r" && !event.shiftKey) {
+        event.preventDefault();
+        void handleManualRefresh(els["btn-refresh"]);
       }
     });
+  }
 
-    els["btn-toggle-log"].addEventListener("click", () => {
-      const isHidden = els["log-drawer"].hidden;
-      els["log-drawer"].hidden = !isHidden;
-      els["btn-toggle-log"].setAttribute("aria-expanded", isHidden ? "true" : "false");
-      els["btn-toggle-log"].textContent = isHidden ? "收起日志" : "展开日志";
-    });
+  async function handleManualRefresh(triggerBtn = null) {
+    await withBoardAction(
+      "刷新板端状态与应用列表",
+      async () => {
+        await Promise.all([fetchTelemetryOnce(), refreshBoardAll()]);
+        notify("info", "状态与板端应用列表已刷新");
+      },
+      { triggerBtn, busyText: "刷新中…" },
+    );
+  }
 
-    els["btn-clear-log"].addEventListener("click", () => {
-      state.logs = [];
-      renderLogs();
-    });
+  function bindEvents() {
+    if (els["btn-refresh"]) {
+      els["btn-refresh"].addEventListener("click", () => {
+        void handleManualRefresh(els["btn-refresh"]);
+      });
+    }
+    if (els["btn-offline-retry"]) {
+      els["btn-offline-retry"].addEventListener("click", () => {
+        void handleManualRefresh(els["btn-offline-retry"]);
+      });
+    }
+    if (els["btn-reboot"]) {
+      els["btn-reboot"].addEventListener("click", () => handlePowerAction("reboot"));
+    }
+    if (els["btn-poweroff"]) {
+      els["btn-poweroff"].addEventListener("click", () => handlePowerAction("poweroff"));
+    }
+    if (els["btn-stop-fg"]) {
+      els["btn-stop-fg"].addEventListener("click", () => {
+        void handleStopForeground(els["btn-stop-fg"]);
+      });
+    }
+    if (els["board-fg-app"]) {
+      els["board-fg-app"].addEventListener("click", jumpToForegroundAppCard);
+    }
+    if (els["btn-deploy-deck"]) {
+      els["btn-deploy-deck"].addEventListener("click", () => {
+        void handleDeployPineaDeck(els["btn-deploy-deck"]);
+      });
+    }
+    if (els["btn-cleanup-custom"]) {
+      els["btn-cleanup-custom"].addEventListener("click", () => {
+        void handleCleanupCustom(els["btn-cleanup-custom"]);
+      });
+    }
+
+    if (els["app-search-input"]) {
+      els["app-search-input"].addEventListener("input", (event) => {
+        const nextQuery = event.target.value.trim();
+        const wasEmpty = !state.searchQuery;
+        state.searchQuery = nextQuery;
+
+        if (els["btn-search-clear"]) {
+          els["btn-search-clear"].hidden = !nextQuery;
+        }
+
+        if (wasEmpty && nextQuery) {
+          state.preSearchGroup = state.activeGroup;
+        } else if (!nextQuery && state.preSearchGroup) {
+          const prev = state.preSearchGroup;
+          state.preSearchGroup = null;
+          selectGroup(prev);
+        }
+
+        if (state.boardApps) {
+          renderBoardApps(state.boardApps);
+        }
+      });
+    }
+
+    if (els["btn-search-clear"]) {
+      els["btn-search-clear"].addEventListener("click", () => {
+        clearSearch({ restoreGroup: true, focusInput: true });
+      });
+    }
+
+    const logToggleBtn = pickEl("btn-log-toggle", "btn-toggle-log");
+    if (logToggleBtn) {
+      logToggleBtn.addEventListener("click", () => toggleLogDrawer());
+    }
+
+    const logClearBtn = pickEl("btn-log-clear", "btn-clear-log");
+    if (logClearBtn) {
+      logClearBtn.addEventListener("click", () => {
+        state.logs = [];
+        renderLogs();
+      });
+    }
 
     for (const btn of document.querySelectorAll(".copy-btn")) {
       btn.addEventListener("click", () => handleCopyButton(btn));
@@ -1886,10 +3384,15 @@
 
   async function bootstrap() {
     initDomRefs();
-    setupDialog();
+    loadPersistedPreferences();
+    setupDialogs();
     setupTabs();
     setupMirrorControls();
+    setupGlobalShortcuts();
     bindEvents();
+    updateMirrorPresetButtons();
+    updateMirrorZoomUI();
+    syncFullscreenButtonState();
 
     appendLog("info", "Pinea Deck 管控工作台初始化中…");
     await Promise.all([fetchTelemetryOnce(), refreshBoardAll()]);

@@ -16,6 +16,7 @@ WEB_DIR = PRODUCT_ROOT / "src" / "pinea_deck" / "web"
 INDEX_HTML = WEB_DIR / "templates" / "index.html"
 STYLES_CSS = WEB_DIR / "static" / "styles.css"
 APP_JS = WEB_DIR / "static" / "app.js"
+QR_JS = WEB_DIR / "static" / "qr.js"
 
 
 class _StubCollector:
@@ -115,8 +116,11 @@ def test_index_and_static_assets_served() -> None:
         html = index_res.text
         assert "Pinea Deck" in html
         assert '<meta name="color-scheme" content="dark">' in html
+        assert "data:image/svg+xml" in html
         assert 'href="/static/styles.css"' in html
+        assert 'src="/static/qr.js"' in html
         assert 'src="/static/app.js"' in html
+        assert html.index("/static/qr.js") < html.index("/static/app.js")
 
         css_res = client.get("/static/styles.css")
         assert css_res.status_code == 200
@@ -125,6 +129,12 @@ def test_index_and_static_assets_served() -> None:
         assert "#0D1017" in css_res.text
         assert "#171C26" in css_res.text
         assert "#262E3D" in css_res.text
+
+        qr_res = client.get("/static/qr.js")
+        assert qr_res.status_code == 200
+        assert "javascript" in qr_res.headers["content-type"]
+        assert "PineaQR" in qr_res.text
+        assert "renderToCanvas" in qr_res.text
 
         js_res = client.get("/static/app.js")
         assert js_res.status_code == 200
@@ -135,8 +145,10 @@ def test_index_and_static_assets_served() -> None:
 def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
 
-    # 原生 <dialog> 确认弹窗及语义守卫
+    # 原生 <dialog> 确认弹窗、配对码弹窗、快捷键弹窗及语义守卫
     assert '<dialog id="confirm-dialog"' in html
+    assert '<dialog id="pairing-dialog"' in html
+    assert '<dialog id="shortcut-dialog"' in html
     assert '<form method="dialog"' in html
     assert '<h2 id="confirm-title"' in html
     assert '<h1 id="confirm-title"' not in html
@@ -145,21 +157,25 @@ def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
     assert 'role="dialog"' not in html
     assert "aria-modal" not in html
 
-    # 顶栏电源、健康卡片、遥测预览与三分组应用管理台核心元素
+    # 顶栏电源、健康卡片、遥测预览、双栏 Command Deck、投屏微交互与三分组应用管理台核心元素
     required_ids = [
         "board-conn-badge",
         "btn-refresh",
         "btn-reboot",
         "btn-poweroff",
+        "btn-open-pairing",
+        "btn-open-shortcuts",
         "board-health-card",
         "btn-stop-fg",
         "board-offline-banner",
+        "btn-offline-retry",
         "board-cmm-bar",
         "board-busy-badge",
         "telemetry-card",
         "tele-cpu-cores",
         "endpoint-usb",
         "endpoint-lan",
+        "command-deck",
         "btn-deploy-deck",
         "external-projects-bar",
         "btn-cleanup-custom",
@@ -170,15 +186,29 @@ def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
         "panel-modelbest",
         "panel-sipeed",
         "app-search-input",
+        "btn-search-clear",
         "log-drawer",
         "toast-region",
         "mirror-section",
         "mirror-panel-body",
+        "mirror-stage-wrap",
         "mirror-canvas",
+        "mirror-fx-canvas",
+        "mirror-switch-banner",
         "btn-mirror-toggle",
         "btn-mirror-snapshot",
+        "btn-mirror-zoom-1x",
+        "btn-mirror-zoom-15x",
+        "btn-mirror-fullscreen",
+        "btn-mirror-home",
+        "chk-mirror-auto-open",
         "btn-func-short",
         "btn-func-long",
+        "pairing-dialog",
+        "pairing-qr-canvas",
+        "btn-pairing-usb",
+        "btn-pairing-lan",
+        "shortcut-dialog",
     ]
     for element_id in required_ids:
         assert f'id="{element_id}"' in html, f"页面缺少必要元素 id={element_id}"
@@ -195,8 +225,9 @@ def test_html_contains_native_dialog_and_required_workbench_controls() -> None:
 
 def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
     js = APP_JS.read_text(encoding="utf-8")
+    qr_js = QR_JS.read_text(encoding="utf-8")
 
-    # 严格禁止不安全 HTML 字符串注入和动态代码执行
+    # 严格禁止不安全 HTML 字符串注入和动态代码执行（覆盖 app.js 与 qr.js）
     forbidden_sinks = [
         "innerHTML",
         "outerHTML",
@@ -205,9 +236,12 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
         "eval(",
         "new Function",
     ]
-    for sink in forbidden_sinks:
-        assert sink not in js, f"app.js 不允许使用危险注入/执行接口: {sink}"
+    for asset_name, script_text in (("app.js", js), ("qr.js", qr_js)):
+        for sink in forbidden_sinks:
+            assert sink not in script_text, f"{asset_name} 不允许使用危险注入/执行接口: {sink}"
 
+    assert "PineaQR" in qr_js
+    assert "renderToCanvas" in qr_js
     assert "textContent" in js
     assert "document.createElement" in js
 
@@ -248,6 +282,18 @@ def test_app_js_zero_dangerous_dom_sinks_and_full_api_contract() -> None:
     assert "appsStaleOffline" in js
     assert "await refreshBoardApps();" in js
 
+    # 交互体验关键契约：双向闭环、触控叠层、两段长按与离线配对码
+    for marker in (
+        "waitForForegroundConvergence",
+        "mirror-fx-canvas",
+        "PineaQR",
+        "is-mirror-open",
+        "is-mirror-zoomed",
+        "is-armed",
+        "is-holding",
+    ):
+        assert marker in js, f"app.js 缺少交互升级关键标识: {marker}"
+
 
 def test_styles_css_dialog_scroll_containment_and_closed_state_safety() -> None:
     css = STYLES_CSS.read_text(encoding="utf-8")
@@ -272,7 +318,7 @@ def test_web_assets_contain_zero_host_repo_or_sibling_identifiers() -> None:
         "".join(["audio_", "studio"]),
     ]
 
-    for asset_path in (INDEX_HTML, STYLES_CSS, APP_JS):
+    for asset_path in (INDEX_HTML, STYLES_CSS, APP_JS, QR_JS):
         content = asset_path.read_text(encoding="utf-8")
         for token in forbidden_tokens:
             assert token not in content, f"{asset_path.name} 包含禁止标识: {token}"
