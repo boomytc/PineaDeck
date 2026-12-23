@@ -126,6 +126,7 @@ export function mountMonitorPage(container: HTMLElement, ctx: PluginUiContext): 
   let timerId: ReturnType<typeof setTimeout> | null = null;
   let activeController: AbortController | null = null;
   let latestSnapshot: TelemetrySnapshot | null = null;
+  let lastSeriesTimestamp: number | null = null;
 
   const initialCap = capacityForInterval(intervalSeconds);
   const cpuSeries = new RollingSeries(initialCap);
@@ -771,19 +772,29 @@ export function mountMonitorPage(container: HTMLElement, ctx: PluginUiContext): 
       banner.hidden = true;
       alertInlineEl.hidden = true;
 
-      const rawCpu = snap.cpu?.percent;
-      cpuSeries.push(
-        typeof rawCpu === "number" && Number.isFinite(rawCpu) ? clampPercent(rawCpu) : null,
-      );
-      const rawMem = snap.mem?.percent;
-      memSeries.push(
-        typeof rawMem === "number" && Number.isFinite(rawMem) ? clampPercent(rawMem) : null,
-      );
+      // 后台按固定周期采样，前端轮询偶尔会读到同一份快照：
+      // 同一快照只写入一个趋势点，避免趋势图出现重复采样与时间轴偏移。
+      const snapTimestamp =
+        typeof snap.timestamp === "number" && Number.isFinite(snap.timestamp)
+          ? snap.timestamp
+          : null;
+      const isFreshSample = snapTimestamp === null || snapTimestamp !== lastSeriesTimestamp;
+      if (isFreshSample) {
+        lastSeriesTimestamp = snapTimestamp;
+        const rawCpu = snap.cpu?.percent;
+        cpuSeries.push(
+          typeof rawCpu === "number" && Number.isFinite(rawCpu) ? clampPercent(rawCpu) : null,
+        );
+        const rawMem = snap.mem?.percent;
+        memSeries.push(
+          typeof rawMem === "number" && Number.isFinite(rawMem) ? clampPercent(rawMem) : null,
+        );
 
-      const { activeNic } = resolveActiveNic(snap);
-      const nicInfo = activeNic ? snap.net?.interfaces?.[activeNic] : undefined;
-      rxSeries.push(nicInfo ? nicInfo.speed_rx : null);
-      txSeries.push(nicInfo ? nicInfo.speed_tx : null);
+        const { activeNic } = resolveActiveNic(snap);
+        const nicInfo = activeNic ? snap.net?.interfaces?.[activeNic] : undefined;
+        rxSeries.push(nicInfo ? nicInfo.speed_rx : null);
+        txSeries.push(nicInfo ? nicInfo.speed_tx : null);
+      }
 
       renderSnapshot(snap);
     } catch (err) {
@@ -794,6 +805,7 @@ export function mountMonitorPage(container: HTMLElement, ctx: PluginUiContext): 
       memSeries.pushGap();
       rxSeries.pushGap();
       txSeries.pushGap();
+      lastSeriesTimestamp = null;
       const reason = err instanceof Error ? err.message : "连接失败";
       renderErrorState(reason);
     } finally {

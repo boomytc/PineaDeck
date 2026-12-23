@@ -10,7 +10,8 @@ use axum::extract::ConnectInfo;
 use axum::http::{header, Request, StatusCode};
 use pinea_daemon::{
     build_router, compute_disk_metrics, compute_memory_metrics, is_ignored_interface,
-    parse_nvidia_smi_csv, read_running_daemon_meta, select_primary_nic, serve_with_listener,
+    parse_apple_gpu_ioreg, parse_nvidia_smi_csv, read_running_daemon_meta, select_primary_nic,
+    serve_with_listener,
     DaemonOptions, DaemonRuntime, LogHub, TelemetryNicInfo, DAEMON_META_FILE_NAME,
 };
 use pinea_device::credential::MemorySecretStore;
@@ -325,11 +326,17 @@ fn sys_monitor_pure_metrics_apfs_nic_filter_and_gpu_csv() {
     assert_eq!(linux_disk.used, 550);
     assert_eq!(linux_disk.percent, 55.0);
 
-    // 内存指标
+    // 内存指标：available 有效时使用 total - available
     let mem = compute_memory_metrics(16_000, 4_000, 10_000, 500, 2_000);
     assert_eq!(mem.used, 12_000);
     assert_eq!(mem.percent, 75.0);
     assert_eq!(mem.swap_percent, 25.0);
+
+    // macOS 上 sysinfo 不提供 available（恒为 0），必须回退到内核口径的 used_memory
+    let gib = 1024u64 * 1024 * 1024;
+    let darwin_mem = compute_memory_metrics(24 * gib, 0, 18 * gib, 0, 0);
+    assert_eq!(darwin_mem.used, 18 * gib);
+    assert_eq!(darwin_mem.percent, 75.0);
 
     // 虚拟网卡过滤与主网卡排序
     let ignored_nics = vec!["lo".into(), "utun".into(), "docker".into()];
@@ -365,6 +372,22 @@ fn sys_monitor_pure_metrics_apfs_nic_filter_and_gpu_csv() {
     assert_eq!(gpus[0].load, 42.0);
     assert_eq!(gpus[0].mem_used_mb, 4096);
     assert_eq!(gpus[0].temp_c, Some(61.0));
+
+    // Apple Silicon 内置 GPU（ioreg IOAccelerator PerformanceStatistics）
+    let ioreg = r#"
++-o AGXAcceleratorG16X  <class AGXAcceleratorG16X, id 0x100000597, registered, matched, active, busy 0 (12726 ms), retain 89>
+    {
+      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=5779947520,"Tiler Utilization %"=9,"Device Utilization %"=37,"In use system memory"=2088353792}
+      "model" = "Apple M4 Pro"
+    }
+"#;
+    let apple = parse_apple_gpu_ioreg(ioreg, 24 * 1024 * 1024 * 1024);
+    assert_eq!(apple.len(), 1);
+    assert_eq!(apple[0].name, "Apple M4 Pro");
+    assert_eq!(apple[0].load, 37.0);
+    assert_eq!(apple[0].mem_used_mb, 2088353792 / (1024 * 1024));
+    assert_eq!(apple[0].mem_total_mb, 24 * 1024);
+    assert!(apple[0].temp_c.is_none());
 }
 
 #[tokio::test]

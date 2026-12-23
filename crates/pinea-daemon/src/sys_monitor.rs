@@ -15,6 +15,8 @@ use pinea_device::endpoints::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use starship_battery::units::ratio::percent as ratio_percent;
+use starship_battery::{Manager as BatteryManager, State as BatteryState};
 use sysinfo::{Components, Disks, Networks, System};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -213,6 +215,10 @@ pub fn compute_disk_metrics(
 }
 
 /// 跨平台内存与 Swap 指标计算。
+///
+/// 仅在 `available` 为有效正数时使用 `total - available`；
+/// macOS 上的 `sysinfo` 不提供 available（恒为 0），此时必须回退到内核口径的
+/// `reported_used`，否则会被误算成满内存（100%）。
 pub fn compute_memory_metrics(
     total: u64,
     available: u64,
@@ -220,8 +226,10 @@ pub fn compute_memory_metrics(
     swap_used: u64,
     swap_total: u64,
 ) -> TelemetryMem {
-    let used = if total > 0 && available <= total {
-        total.saturating_sub(available)
+    let used = if total > 0 && available > 0 && available <= total {
+        total - available
+    } else if total > 0 {
+        reported_used.min(total)
     } else {
         reported_used
     };
@@ -296,6 +304,9 @@ fn nic_priority_key(name: &str, preferred_prefixes: &[String]) -> (usize, String
     (preferred_prefixes.len(), lower)
 }
 
+/// GPU 探测结果的复用时长，避免高频外呼 `ioreg` / `nvidia-smi`。
+const GPU_PROBE_TTL: Duration = Duration::from_secs(2);
+
 struct SamplerState {
     system: System,
     networks: Networks,
@@ -303,6 +314,7 @@ struct SamplerState {
     prev_net_counters: HashMap<String, (u64, u64)>,
     prev_net_instant: Option<Instant>,
     nvidia_smi_available: Option<bool>,
+    gpu_cache: Option<(Instant, Vec<TelemetryGpu>)>,
 }
 
 impl SamplerState {
@@ -317,6 +329,7 @@ impl SamplerState {
             prev_net_counters: HashMap::new(),
             prev_net_instant: None,
             nvidia_smi_available: None,
+            gpu_cache: None,
         }
     }
 
@@ -362,7 +375,8 @@ impl SamplerState {
         let net = self.collect_network(cfg);
         let disk = self.collect_disk();
         let cpu_temps = self.collect_cpu_temps();
-        let gpu = self.probe_nvidia_gpu();
+        let gpu = self.probe_gpus();
+        let battery = collect_battery();
 
         TelemetrySnapshot {
             host: resolve_host_label(cfg),
@@ -373,11 +387,7 @@ impl SamplerState {
             mem,
             net,
             disk,
-            battery: TelemetryBattery {
-                present: false,
-                percent: None,
-                plugged: None,
-            },
+            battery,
             temp: TelemetryTemp { cpu: cpu_temps },
             gpu,
         }
@@ -474,6 +484,7 @@ impl SamplerState {
     }
 
     fn collect_cpu_temps(&self) -> Vec<f64> {
+        // macOS 的传感器句柄（IOHIDEventSystemClient）非 Send，无法驻留在跨线程采样状态中
         let components = Components::new_with_refreshed_list();
         let mut preferred = Vec::new();
         let mut fallback = Vec::new();
@@ -502,6 +513,21 @@ impl SamplerState {
         } else {
             fallback
         }
+    }
+
+    fn probe_gpus(&mut self) -> Vec<TelemetryGpu> {
+        if let Some((probed_at, cached)) = &self.gpu_cache {
+            if probed_at.elapsed() < GPU_PROBE_TTL {
+                return cached.clone();
+            }
+        }
+
+        let mut gpus = self.probe_nvidia_gpu();
+        if gpus.is_empty() {
+            gpus = probe_apple_gpu(self.system.total_memory());
+        }
+        self.gpu_cache = Some((Instant::now(), gpus.clone()));
+        gpus
     }
 
     fn probe_nvidia_gpu(&mut self) -> Vec<TelemetryGpu> {
@@ -595,6 +621,142 @@ pub fn parse_nvidia_smi_csv(stdout: &str) -> Vec<TelemetryGpu> {
     gpus
 }
 
+/// 采集本机电池电量与充电状态；无电池设备返回 `present: false`。
+fn collect_battery() -> TelemetryBattery {
+    let absent = TelemetryBattery {
+        present: false,
+        percent: None,
+        plugged: None,
+    };
+    let Ok(manager) = BatteryManager::new() else {
+        return absent;
+    };
+    let Ok(batteries) = manager.batteries() else {
+        return absent;
+    };
+
+    let mut count = 0usize;
+    let mut percent_sum = 0.0f64;
+    let mut plugged = false;
+    for battery in batteries.flatten() {
+        let soc = f64::from(battery.state_of_charge().get::<ratio_percent>());
+        if !soc.is_finite() {
+            continue;
+        }
+        count += 1;
+        percent_sum += soc.clamp(0.0, 100.0);
+        plugged |= matches!(
+            battery.state(),
+            BatteryState::Charging | BatteryState::Full | BatteryState::Paused
+        );
+    }
+
+    if count == 0 {
+        return absent;
+    }
+    TelemetryBattery {
+        present: true,
+        percent: Some((percent_sum / count as f64).round().clamp(0.0, 100.0) as u8),
+        plugged: Some(plugged),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_apple_gpu(system_total_memory: u64) -> Vec<TelemetryGpu> {
+    let Ok(output) = Command::new("ioreg")
+        .args(["-r", "-d", "1", "-c", "IOAccelerator"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_apple_gpu_ioreg(&String::from_utf8_lossy(&output.stdout), system_total_memory)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn probe_apple_gpu(_system_total_memory: u64) -> Vec<TelemetryGpu> {
+    Vec::new()
+}
+
+/// 解析 `ioreg -r -d 1 -c IOAccelerator` 输出中的内置 GPU 利用率与占用内存。
+pub fn parse_apple_gpu_ioreg(stdout: &str, system_total_memory: u64) -> Vec<TelemetryGpu> {
+    let mut gpus = Vec::new();
+    let mut current: Option<(Option<f64>, u64, Option<String>)> = None;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("+-o") {
+            if let Some((load, mem_used_bytes, model)) = current.take() {
+                if let Some(gpu) = build_apple_gpu(load, mem_used_bytes, model, system_total_memory) {
+                    gpus.push(gpu);
+                }
+            }
+            current = Some((None, 0, None));
+            continue;
+        }
+        let Some((load, mem_used_bytes, model)) = current.as_mut() else {
+            continue;
+        };
+        if let Some(raw) = trimmed.strip_prefix("\"model\" = ") {
+            let name = raw.trim().trim_matches('"').trim();
+            if !name.is_empty() {
+                *model = Some(name.to_string());
+            }
+        }
+        if let Some(value) = extract_ioreg_number(trimmed, "\"Device Utilization %\"=") {
+            *load = Some(value.clamp(0.0, 100.0));
+        }
+        if let Some(value) = extract_ioreg_number(trimmed, "\"In use system memory\"=") {
+            *mem_used_bytes = value.max(0.0) as u64;
+        }
+    }
+    if let Some((load, mem_used_bytes, model)) = current.take() {
+        if let Some(gpu) = build_apple_gpu(load, mem_used_bytes, model, system_total_memory) {
+            gpus.push(gpu);
+        }
+    }
+    gpus
+}
+
+fn build_apple_gpu(
+    load: Option<f64>,
+    mem_used_bytes: u64,
+    model: Option<String>,
+    system_total_memory: u64,
+) -> Option<TelemetryGpu> {
+    // 缺少利用率的 IOAccelerator 条目（如仅暴露显示属性）不作为 GPU 数据上报
+    let load = load?;
+    let mem_used_mb = mem_used_bytes / (1024 * 1024);
+    let mem_total_mb = system_total_memory / (1024 * 1024);
+    let mem_percent = if mem_total_mb > 0 {
+        round_1((mem_used_mb as f64 / mem_total_mb as f64) * 100.0)
+    } else {
+        0.0
+    };
+    Some(TelemetryGpu {
+        name: model.unwrap_or_else(|| "Apple GPU".to_string()),
+        load: round_1(load),
+        mem_used_mb,
+        mem_total_mb,
+        mem_percent,
+        temp_c: None,
+    })
+}
+
+fn extract_ioreg_number(line: &str, marker: &str) -> Option<f64> {
+    let idx = line.find(marker)?;
+    let rest = &line[idx + marker.len()..];
+    let end = rest
+        .find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+'))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 /// 后台周期采集服务：提供无阻塞实时遥测快照读取与配置热更新。
 pub struct SysMonitorService {
     settings: Arc<RwLock<SysMonitorSettings>>,
@@ -642,6 +804,7 @@ impl SysMonitorService {
 
         let handle = tokio::spawn(async move {
             loop {
+                let cycle_start = Instant::now();
                 let cfg = settings
                     .read()
                     .map(|g| g.clone())
@@ -662,7 +825,10 @@ impl SysMonitorService {
                     }
                 }
 
-                let wait_dur = Duration::from_secs_f64(cfg.interval_s.clamp(0.5, 10.0));
+                let interval = Duration::from_secs_f64(cfg.interval_s.clamp(0.5, 10.0));
+                let wait_dur = interval
+                    .saturating_sub(cycle_start.elapsed())
+                    .max(Duration::from_millis(50));
                 tokio::select! {
                     _ = cancel_clone.cancelled() => break,
                     _ = notify.notified() => continue,

@@ -29,8 +29,8 @@ pub use security::{
     LoopbackGuardConfig,
 };
 pub use sys_monitor::{
-    compute_disk_metrics, compute_memory_metrics, is_ignored_interface, parse_nvidia_smi_csv,
-    select_primary_nic, SysMonitorService, SysMonitorSettings, TelemetryBattery, TelemetryCpu,
-    TelemetryDisk, TelemetryGpu, TelemetryMem, TelemetryNet, TelemetryNicInfo, TelemetrySnapshot,
-    TelemetryTemp,
+    compute_disk_metrics, compute_memory_metrics, is_ignored_interface, parse_apple_gpu_ioreg,
+    parse_nvidia_smi_csv, select_primary_nic, SysMonitorService, SysMonitorSettings,
+    TelemetryBattery, TelemetryCpu, TelemetryDisk, TelemetryGpu, TelemetryMem, TelemetryNet,
+    TelemetryNicInfo, TelemetrySnapshot, TelemetryTemp,
 };

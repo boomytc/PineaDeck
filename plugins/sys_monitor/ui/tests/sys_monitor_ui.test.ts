@@ -624,10 +624,22 @@ describe("plugins/sys_monitor/ui 动态 ESM 插件契约与渲染", () => {
     const { ctx } = createMockContext({
       telemetrySequence: [
         SAMPLE_TELEMETRY,
-        { ...SAMPLE_TELEMETRY, cpu: { ...SAMPLE_TELEMETRY.cpu, percent: 55 } },
+        {
+          ...SAMPLE_TELEMETRY,
+          timestamp: (SAMPLE_TELEMETRY.timestamp ?? 0) + 1,
+          cpu: { ...SAMPLE_TELEMETRY.cpu, percent: 55 },
+        },
         new Error("timeout"),
-        { ...SAMPLE_TELEMETRY, cpu: { ...SAMPLE_TELEMETRY.cpu, percent: 30 } },
-        { ...SAMPLE_TELEMETRY, cpu: { ...SAMPLE_TELEMETRY.cpu, percent: 45 } },
+        {
+          ...SAMPLE_TELEMETRY,
+          timestamp: (SAMPLE_TELEMETRY.timestamp ?? 0) + 3,
+          cpu: { ...SAMPLE_TELEMETRY.cpu, percent: 30 },
+        },
+        {
+          ...SAMPLE_TELEMETRY,
+          timestamp: (SAMPLE_TELEMETRY.timestamp ?? 0) + 4,
+          cpu: { ...SAMPLE_TELEMETRY.cpu, percent: 45 },
+        },
       ],
     });
     const container = document.createElement("div");
