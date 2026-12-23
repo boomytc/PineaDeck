@@ -698,6 +698,57 @@ describe("plugins/sys_monitor/ui 动态 ESM 插件契约与渲染", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("monitor 页面同一快照时间戳不重复写入趋势点，但界面仍实时渲染最新值", async () => {
+    const baseCpu = SAMPLE_TELEMETRY.cpu;
+    const { ctx } = createMockContext({
+      telemetrySequence: [
+        { ...SAMPLE_TELEMETRY, timestamp: 1760000000.5, cpu: { ...baseCpu, percent: 42.5 } },
+        { ...SAMPLE_TELEMETRY, timestamp: 1760000000.5, cpu: { ...baseCpu, percent: 55 } },
+        { ...SAMPLE_TELEMETRY, timestamp: 1760000001.5, cpu: { ...baseCpu, percent: 60 } },
+      ],
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+
+    const cleanup = await plugin.pages![0]!.mount(container, ctx);
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("42.5%");
+    });
+    // 重复时间戳：界面更新为 55.0%，但趋势图不应新增第二个采样点
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("55.0%");
+    });
+    // 新时间戳：趋势图追加第二个点
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("60.0%");
+    });
+
+    const sparkHost = container.querySelector(".psm-spark-host") as HTMLElement | null;
+    expect(sparkHost).not.toBeNull();
+    vi.spyOn(sparkHost!, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 360,
+      bottom: 144,
+      width: 360,
+      height: 144,
+      toJSON: () => ({}),
+    });
+    sparkHost!.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 0 }));
+    const readout = container.querySelector(".psm-chart-readout")?.textContent ?? "";
+    expect(readout).toContain("42.5%");
+    expect(readout).toContain("-1s");
+    expect(container.querySelectorAll("svg.psm-spark-svg polyline").length).toBe(1);
+
+    (cleanup as () => void)();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("createSparklineChart 支持悬停十字准星、最近邻吸附读数（含 null 空缺与双系列网络）及移出卸载", () => {
     const chart = createSparklineChart(document);
     document.body.appendChild(chart.element);

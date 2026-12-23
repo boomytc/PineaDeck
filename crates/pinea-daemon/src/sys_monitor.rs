@@ -105,6 +105,17 @@ impl SysMonitorSettings {
                 settings.ignored_nic_prefixes = parsed;
             }
         }
+        if let Some(arr) = obj.get("ignored_ip_prefixes").and_then(Value::as_array) {
+            let parsed: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parsed.is_empty() {
+                settings.ignored_ip_prefixes = parsed;
+            }
+        }
         settings
     }
 }
@@ -216,17 +227,24 @@ pub fn compute_disk_metrics(
 
 /// 跨平台内存与 Swap 指标计算。
 ///
-/// 仅在 `available` 为有效正数时使用 `total - available`；
-/// macOS 上的 `sysinfo` 不提供 available（恒为 0），此时必须回退到内核口径的
-/// `reported_used`，否则会被误算成满内存（100%）。
+/// macOS（darwin）上 `sysinfo` 的 `available_memory()` 以
+/// `free + inactive + purgeable - compressor` 估算，压缩内存较大时会塌缩到接近 0，
+/// 直接用 `total - available` 会把真实占用（约 70%）误报成 97%~100%；
+/// 因此 darwin 固定采用内核口径的 `reported_used`（active + wired + compressed）。
+/// 其他平台在 `available` 有效时使用 `total - available`。
 pub fn compute_memory_metrics(
     total: u64,
     available: u64,
     reported_used: u64,
+    platform_name: &str,
     swap_used: u64,
     swap_total: u64,
 ) -> TelemetryMem {
-    let used = if total > 0 && available > 0 && available <= total {
+    let available_usable = !platform_name.eq_ignore_ascii_case("darwin")
+        && total > 0
+        && available > 0
+        && available <= total;
+    let used = if available_usable {
         total - available
     } else if total > 0 {
         reported_used.min(total)
@@ -304,8 +322,9 @@ fn nic_priority_key(name: &str, preferred_prefixes: &[String]) -> (usize, String
     (preferred_prefixes.len(), lower)
 }
 
-/// GPU 探测结果的复用时长，避免高频外呼 `ioreg` / `nvidia-smi`。
-const GPU_PROBE_TTL: Duration = Duration::from_secs(2);
+/// 慢速外部探测（温度传感器 / Apple GPU）结果复用时长，
+/// 避免每个采样周期都执行高开销的传感器读取与 `ioreg` / `nvidia-smi` 外呼。
+const SLOW_PROBE_TTL: Duration = Duration::from_secs(2);
 
 struct SamplerState {
     system: System,
@@ -314,13 +333,14 @@ struct SamplerState {
     prev_net_counters: HashMap<String, (u64, u64)>,
     prev_net_instant: Option<Instant>,
     nvidia_smi_available: Option<bool>,
+    cpu_warmed: bool,
+    temp_cache: Option<(Instant, Vec<f64>)>,
     gpu_cache: Option<(Instant, Vec<TelemetryGpu>)>,
 }
 
 impl SamplerState {
     fn new() -> Self {
         let mut system = System::new();
-        system.refresh_cpu_usage();
         system.refresh_memory();
         Self {
             system,
@@ -329,11 +349,25 @@ impl SamplerState {
             prev_net_counters: HashMap::new(),
             prev_net_instant: None,
             nvidia_smi_available: None,
+            cpu_warmed: false,
+            temp_cache: None,
             gpu_cache: None,
         }
     }
 
+    /// `sysinfo` 首次刷新 CPU 只建立基线（否则会输出开机以来的累计均值而非实时占用）：
+    /// 首次采样前先建立基线并等待最小刷新间隔，确保首帧就是真实瞬时占用。
+    fn warm_up_cpu_usage(&mut self) {
+        if self.cpu_warmed {
+            return;
+        }
+        self.system.refresh_cpu_usage();
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(10));
+        self.cpu_warmed = true;
+    }
+
     fn collect(&mut self, cfg: &SysMonitorSettings) -> TelemetrySnapshot {
+        self.warm_up_cpu_usage();
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
         self.networks.refresh(true);
@@ -364,10 +398,12 @@ impl SamplerState {
             ],
         };
 
+        let platform_name = current_platform_name();
         let mem = compute_memory_metrics(
             self.system.total_memory(),
             self.system.available_memory(),
             self.system.used_memory(),
+            platform_name,
             self.system.used_swap(),
             self.system.total_swap(),
         );
@@ -380,7 +416,7 @@ impl SamplerState {
 
         TelemetrySnapshot {
             host: resolve_host_label(cfg),
-            platform: current_platform_name().to_string(),
+            platform: platform_name.to_string(),
             timestamp: current_unix_timestamp_s(),
             uptime_s: System::uptime(),
             cpu,
@@ -483,7 +519,18 @@ impl SamplerState {
         }
     }
 
-    fn collect_cpu_temps(&self) -> Vec<f64> {
+    fn collect_cpu_temps(&mut self) -> Vec<f64> {
+        if let Some((probed_at, cached)) = &self.temp_cache {
+            if probed_at.elapsed() < SLOW_PROBE_TTL {
+                return cached.clone();
+            }
+        }
+        let temps = self.read_cpu_temps();
+        self.temp_cache = Some((Instant::now(), temps.clone()));
+        temps
+    }
+
+    fn read_cpu_temps(&self) -> Vec<f64> {
         // macOS 的传感器句柄（IOHIDEventSystemClient）非 Send，无法驻留在跨线程采样状态中
         let components = Components::new_with_refreshed_list();
         let mut preferred = Vec::new();
@@ -517,7 +564,7 @@ impl SamplerState {
 
     fn probe_gpus(&mut self) -> Vec<TelemetryGpu> {
         if let Some((probed_at, cached)) = &self.gpu_cache {
-            if probed_at.elapsed() < GPU_PROBE_TTL {
+            if probed_at.elapsed() < SLOW_PROBE_TTL {
                 return cached.clone();
             }
         }
@@ -663,7 +710,7 @@ fn collect_battery() -> TelemetryBattery {
 
 #[cfg(target_os = "macos")]
 fn probe_apple_gpu(system_total_memory: u64) -> Vec<TelemetryGpu> {
-    let Ok(output) = Command::new("ioreg")
+    let Ok(output) = Command::new("/usr/sbin/ioreg")
         .args(["-r", "-d", "1", "-c", "IOAccelerator"])
         .output()
     else {
@@ -699,16 +746,15 @@ pub fn parse_apple_gpu_ioreg(stdout: &str, system_total_memory: u64) -> Vec<Tele
         let Some((load, mem_used_bytes, model)) = current.as_mut() else {
             continue;
         };
-        if let Some(raw) = trimmed.strip_prefix("\"model\" = ") {
-            let name = raw.trim().trim_matches('"').trim();
-            if !name.is_empty() {
-                *model = Some(name.to_string());
+        if let Some(raw) = trimmed.strip_prefix("\"model\"") {
+            if let Some(name) = extract_ioreg_string_value(raw) {
+                *model = Some(name);
             }
         }
-        if let Some(value) = extract_ioreg_number(trimmed, "\"Device Utilization %\"=") {
+        if let Some(value) = extract_ioreg_number(trimmed, "Device Utilization %") {
             *load = Some(value.clamp(0.0, 100.0));
         }
-        if let Some(value) = extract_ioreg_number(trimmed, "\"In use system memory\"=") {
+        if let Some(value) = extract_ioreg_number(trimmed, "In use system memory") {
             *mem_used_bytes = value.max(0.0) as u64;
         }
     }
@@ -745,9 +791,11 @@ fn build_apple_gpu(
     })
 }
 
-fn extract_ioreg_number(line: &str, marker: &str) -> Option<f64> {
-    let idx = line.find(marker)?;
-    let rest = &line[idx + marker.len()..];
+fn extract_ioreg_number(line: &str, key: &str) -> Option<f64> {
+    let quoted = format!("\"{key}\"");
+    let idx = line.find(&quoted)?;
+    let rest = line[idx + quoted.len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
     let end = rest
         .find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+'))
         .unwrap_or(rest.len());
@@ -755,6 +803,19 @@ fn extract_ioreg_number(line: &str, marker: &str) -> Option<f64> {
         return None;
     }
     rest[..end].parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn extract_ioreg_string_value(rest: &str) -> Option<String> {
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let value = rest[..end].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
 }
 
 /// 后台周期采集服务：提供无阻塞实时遥测快照读取与配置热更新。

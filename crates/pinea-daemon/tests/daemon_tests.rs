@@ -12,7 +12,8 @@ use pinea_daemon::{
     build_router, compute_disk_metrics, compute_memory_metrics, is_ignored_interface,
     parse_apple_gpu_ioreg, parse_nvidia_smi_csv, read_running_daemon_meta, select_primary_nic,
     serve_with_listener,
-    DaemonOptions, DaemonRuntime, LogHub, TelemetryNicInfo, DAEMON_META_FILE_NAME,
+    DaemonOptions, DaemonRuntime, LogHub, SysMonitorSettings, TelemetryNicInfo,
+    DAEMON_META_FILE_NAME,
 };
 use pinea_device::credential::MemorySecretStore;
 use pinea_protocol::{AppPaths, DaemonState, LogLevel};
@@ -326,15 +327,15 @@ fn sys_monitor_pure_metrics_apfs_nic_filter_and_gpu_csv() {
     assert_eq!(linux_disk.used, 550);
     assert_eq!(linux_disk.percent, 55.0);
 
-    // 内存指标：available 有效时使用 total - available
-    let mem = compute_memory_metrics(16_000, 4_000, 10_000, 500, 2_000);
+    // 内存指标：非 macOS 平台 available 有效时使用 total - available
+    let mem = compute_memory_metrics(16_000, 4_000, 10_000, "linux", 500, 2_000);
     assert_eq!(mem.used, 12_000);
     assert_eq!(mem.percent, 75.0);
     assert_eq!(mem.swap_percent, 25.0);
 
-    // macOS 上 sysinfo 不提供 available（恒为 0），必须回退到内核口径的 used_memory
+    // macOS 上 sysinfo 的 available 严重偏低（压缩内存导致），必须采用内核口径 used_memory
     let gib = 1024u64 * 1024 * 1024;
-    let darwin_mem = compute_memory_metrics(24 * gib, 0, 18 * gib, 0, 0);
+    let darwin_mem = compute_memory_metrics(24 * gib, 712_114_176, 18 * gib, "darwin", 0, 0);
     assert_eq!(darwin_mem.used, 18 * gib);
     assert_eq!(darwin_mem.percent, 75.0);
 
@@ -388,6 +389,51 @@ fn sys_monitor_pure_metrics_apfs_nic_filter_and_gpu_csv() {
     assert_eq!(apple[0].mem_used_mb, 2088353792 / (1024 * 1024));
     assert_eq!(apple[0].mem_total_mb, 24 * 1024);
     assert!(apple[0].temp_c.is_none());
+
+    // 兼容键值等号两侧空格、避免误读 driver 键，且跳过无利用率的 IOAccelerator 条目
+    let spaced_ioreg = r#"
++-o AGXAcceleratorG16X  <class AGXAcceleratorG16X>
+    {
+      "PerformanceStatistics" = {"In use system memory (driver)" = 999, "Device Utilization %" = 12.5, "In use system memory" = 1048576}
+      "model" = "Apple M4 Pro"
+    }
++-o DisplayAccelerator  <class IOAccelerator>
+    {
+      "model" = "Dummy Display"
+    }
+"#;
+    let spaced = parse_apple_gpu_ioreg(spaced_ioreg, 8 * 1024 * 1024 * 1024);
+    assert_eq!(spaced.len(), 1);
+    assert_eq!(spaced[0].name, "Apple M4 Pro");
+    assert_eq!(spaced[0].load, 12.5);
+    assert_eq!(spaced[0].mem_used_mb, 1);
+    assert_eq!(spaced[0].mem_total_mb, 8 * 1024);
+
+    // 采样设置解析：空白裁剪、非法/空列表回退默认、interval 钳制到 [0.5, 10]
+    let settings = SysMonitorSettings::from_json(&json!({
+        "interval_s": 0.1,
+        "host_label": "  DemoHost ",
+        "preferred_nic_prefixes": ["", " en0 ", "  "],
+        "ignored_nic_prefixes": ["utun"],
+        "ignored_ip_prefixes": ["192.168.", "  ", "10."]
+    }));
+    assert_eq!(settings.interval_s, 0.5);
+    assert_eq!(settings.host_label, "DemoHost");
+    assert_eq!(settings.preferred_nic_prefixes, vec!["en0".to_string()]);
+    assert_eq!(settings.ignored_nic_prefixes, vec!["utun".to_string()]);
+    assert_eq!(
+        settings.ignored_ip_prefixes,
+        vec!["192.168.".to_string(), "10.".to_string()]
+    );
+    let defaults = SysMonitorSettings::from_json(&json!({
+        "interval_s": "invalid",
+        "preferred_nic_prefixes": [],
+        "ignored_nic_prefixes": ["", " "]
+    }));
+    assert_eq!(defaults.interval_s, 1.0);
+    assert!(defaults.preferred_nic_prefixes.iter().any(|p| p == "en"));
+    assert!(defaults.ignored_nic_prefixes.iter().any(|p| p == "utun"));
+    assert!(defaults.ignored_ip_prefixes.iter().any(|p| p == "127."));
 }
 
 #[tokio::test]
