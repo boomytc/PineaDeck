@@ -1,0 +1,22 @@
+{
+  "name": "@pinea-deck/plugin-sdk",
+  "version": "0.2.0",
+  "description": "PineaDeck 动态 ESM 插件 UI 契约与安全 RPC SDK",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "check": "tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js"
+  }
+}

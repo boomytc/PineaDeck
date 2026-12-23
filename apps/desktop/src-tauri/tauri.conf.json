@@ -1,0 +1,46 @@
+{
+  "productName": "PineaDeck",
+  "version": "0.2.0",
+  "identifier": "app.pineadeck.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "pnpm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "PineaDeck",
+        "width": 1200,
+        "height": 740,
+        "minWidth": 760,
+        "minHeight": 600,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' tauri: http://tauri.localhost https://tauri.localhost; script-src 'self' tauri: http://tauri.localhost https://tauri.localhost http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline' tauri: http://tauri.localhost https://tauri.localhost http://127.0.0.1:* http://localhost:*; img-src 'self' data: blob: tauri: http://tauri.localhost https://tauri.localhost http://127.0.0.1:* http://localhost:*; connect-src 'self' tauri: http://tauri.localhost https://tauri.localhost http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src http://127.0.0.1:* http://localhost:*; font-src 'self' data: tauri: http://tauri.localhost https://tauri.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "resources": {
+      "../../../board_sdk/pinea_board/**/*": "board_sdk/pinea_board/",
+      "../../../plugins/sys_monitor/plugin.yaml": "plugins/sys_monitor/plugin.yaml",
+      "../../../plugins/sys_monitor/board/**/*": "plugins/sys_monitor/board/",
+      "../../../plugins/sys_monitor/ui/dist/**/*": "plugins/sys_monitor/ui/dist/"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}

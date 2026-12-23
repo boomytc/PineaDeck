@@ -1,0 +1,15 @@
+{
+  "name": "pinea-deck-workspace",
+  "version": "0.2.0",
+  "private": true,
+  "packageManager": "pnpm@11.19.0",
+  "scripts": {
+    "check": "pnpm --filter @pinea-deck/plugin-sdk run build && pnpm -r --if-present run check",
+    "build": "pnpm -r --if-present run build",
+    "test": "pnpm --filter @pinea-deck/plugin-sdk run build && pnpm -r --if-present run test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,27 @@
+id: external_demo
+name: 外部进程示范
+version: "0.1.0"
+author: PineaDeck
+description: 零外部依赖的 Python 标准库外部托管进程范例（健康探活 + stdout 日志归集 + 回环 Web 面板）
+
+service:
+  type: external_process
+  # Windows 环境如未提供 python3，请改为 ["python", "-u", "server.py", "--port", "9105"]
+  # 建议传 -u 关闭 stdout 缓冲，便于 PineaDeck 日志中心实时采集输出
+  command: ["python3", "-u", "server.py", "--port", "9105"]
+  env:
+    APP_GREETING: "Hello from PineaDeck external process"
+  health_url: http://127.0.0.1:9105/health
+  web_url: http://127.0.0.1:9105
+  stop_timeout_ms: 5000
+  auto_start: false # 设为 true 后可随守护进程启动自动拉起
+
+ui:
+  # 仅允许本机回环地址（127.0.0.1 / localhost / [::1]）
+  external_web_url: http://127.0.0.1:9105
+  settings_schema:
+    - key: note
+      label: 备注信息
+      type: string
+      default: "由 PineaDeck PluginHost 统一托管生命周期"
+      description: 演示零前端代码声明式配置表单（原子落盘至 <data_dir>/plugin_settings/external_demo.json）

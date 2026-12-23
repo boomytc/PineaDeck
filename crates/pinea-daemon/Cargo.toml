@@ -1,0 +1,35 @@
+[package]
+name = "pinea-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PineaDeck 统一后台守护进程、内置系统遥测服务、日志中心与回环安全 HTTP/WS 网关"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+http = { workspace = true }
+if-addrs = { workspace = true }
+pinea-device = { workspace = true }
+pinea-paths = { workspace = true }
+pinea-plugin-host = { workspace = true }
+pinea-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+sysinfo = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tempfile = { workspace = true }
+tower = { workspace = true }

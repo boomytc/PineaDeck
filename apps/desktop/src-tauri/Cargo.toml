@@ -1,0 +1,42 @@
+[package]
+name = "pinea-deck-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PineaDeck Tauri v2 跨平台原生桌面壳（同进程托管 DaemonRuntime + 系统托盘 + 单实例）"
+
+[lib]
+name = "pinea_deck_desktop_lib"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "pinea-deck-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+# 默认启用 custom-protocol，确保 `make dev` / `cargo run -p pinea-deck-desktop` 直接加载内置的 apps/desktop/dist
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+pinea-protocol.workspace = true
+pinea-paths.workspace = true
+pinea-device.workspace = true
+pinea-plugin-host.workspace = true
+pinea-daemon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

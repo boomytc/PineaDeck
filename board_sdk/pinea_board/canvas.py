@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
@@ -496,18 +497,23 @@ def draw_gear_icon(canvas: DrawCanvas, cx: int, cy: int, color: RGB = COLOR_MUTE
     canvas.draw_circle(cx, cy, inner_r, color, fill=False, thickness=2)
 
 
+def _draw_square_marker(canvas: DrawCanvas, box: Rect, cx: int, cy: int, *, size: int, color: RGB) -> None:
+    """在边界框内绘制实心方形数据点，避免溢出图表区域。"""
+    half = size // 2
+    x = max(box.x, min(box.right - size, cx - half))
+    y = max(box.y, min(box.bottom - size, cy - half))
+    canvas.draw_rect(x, y, size, size, color, fill=True, radius=0)
+
+
 def draw_sparkline(
     canvas: DrawCanvas,
     box: Rect,
-    series: list[tuple[tuple[float, ...], RGB]],
+    series: Sequence[tuple[Sequence[float | int | None], RGB]],
     *,
     max_value: float,
     right_label: str = "",
 ) -> None:
-    """在指定边界框内绘制 1~2 条历史折线。"""
-    canvas.draw_rect(box.x, box.y, box.w, box.h, COLOR_BG, fill=True, radius=6)
-    canvas.draw_rect(box.x, box.y, box.w, box.h, COLOR_BORDER, fill=False, thickness=1, radius=6)
-
+    """在指定边界框内绘制 1~2 条历史折线（直线 + 方形数据点，支持 None 空缺与孤立点）。"""
     pad_x = 6
     pad_y = 6
     inner_w = max(1, box.w - pad_x * 2)
@@ -515,25 +521,63 @@ def draw_sparkline(
     ceiling = max(float(max_value), 1.0)
 
     mid_y = box.y + pad_y + inner_h // 2
+    base_y = box.bottom - pad_y
     canvas.draw_line(box.x + pad_x, mid_y, box.right - pad_x, mid_y, COLOR_TRACK, thickness=1)
+    canvas.draw_line(box.x + pad_x, base_y, box.right - pad_x, base_y, COLOR_TRACK, thickness=1)
 
     for values, color in series:
-        if not values:
-            continue
-        if len(values) == 1:
-            ratio = max(0.0, min(1.0, float(values[0]) / ceiling))
-            py = box.bottom - pad_y - int(round(ratio * inner_h))
-            canvas.draw_line(box.x + pad_x, py, box.right - pad_x, py, color, thickness=2)
-            continue
         count = len(values)
-        pts: list[tuple[int, int]] = []
-        for idx, val in enumerate(values):
-            px = box.x + pad_x + int(round((idx / float(count - 1)) * inner_w))
-            ratio = max(0.0, min(1.0, float(val) / ceiling))
-            py = box.bottom - pad_y - int(round(ratio * inner_h))
-            pts.append((px, py))
-        for i in range(len(pts) - 1):
-            canvas.draw_line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], color, thickness=2)
+        if count == 0:
+            continue
+
+        segments: list[list[tuple[int, int]]] = []
+        current_seg: list[tuple[int, int]] = []
+        for idx, raw_val in enumerate(values):
+            if raw_val is None:
+                if current_seg:
+                    segments.append(current_seg)
+                    current_seg = []
+                continue
+            val = float(raw_val)
+            if math.isnan(val) or math.isinf(val):
+                if current_seg:
+                    segments.append(current_seg)
+                    current_seg = []
+                continue
+            if count == 1:
+                px = box.right - pad_x
+            else:
+                px = box.x + pad_x + int(round((idx / float(count - 1)) * inner_w))
+            ratio = max(0.0, min(1.0, val / ceiling))
+            py = base_y - int(round(ratio * inner_h))
+            current_seg.append((px, py))
+        if current_seg:
+            segments.append(current_seg)
+
+        step_px = float(inner_w) / float(count - 1) if count > 1 else float(inner_w)
+        dot_stride = 1 if step_px >= 6.0 else max(1, int(math.ceil(6.0 / max(step_px, 0.1))))
+
+        for seg in segments:
+            if len(seg) == 1:
+                px, py = seg[0]
+                _draw_square_marker(canvas, box, px, py, size=5, color=color)
+                continue
+
+            for i in range(len(seg) - 1):
+                canvas.draw_line(seg[i][0], seg[i][1], seg[i + 1][0], seg[i + 1][1], color, thickness=2)
+
+            if dot_stride == 1:
+                marker_indices: Sequence[int] = range(len(seg))
+            else:
+                min_idx = min(range(len(seg)), key=lambda i: seg[i][1])
+                max_idx = max(range(len(seg)), key=lambda i: seg[i][1])
+                selected = {0, len(seg) - 1, min_idx, max_idx}
+                selected.update(range(0, len(seg), dot_stride))
+                marker_indices = sorted(selected)
+
+            for i in marker_indices:
+                px, py = seg[i]
+                _draw_square_marker(canvas, box, px, py, size=4, color=color)
 
     if right_label:
-        canvas.draw_text(box.right - 6, box.y + 3, right_label, COLOR_MUTED, size=14, align="right")
+        canvas.draw_text(box.right - 6, box.y + 2, right_label, COLOR_MUTED, size=14, align="right")

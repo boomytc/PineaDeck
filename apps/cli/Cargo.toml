@@ -1,0 +1,29 @@
+[package]
+name = "pinea-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PineaDeck 命令行工具（pinea），支持无头守护进程管控、目录查询、设备与插件操作"
+
+[[bin]]
+name = "pinea"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true }
+pinea-daemon = { workspace = true }
+pinea-paths = { workspace = true }
+pinea-protocol = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

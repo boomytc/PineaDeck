@@ -8,3 +8,16 @@ dist/
 *.egg-info/
 *.local.*
 .DS_Store
+
+# Rust / Cargo
+/target/
+
+# Node / pnpm / TypeScript
+node_modules/
+*.tsbuildinfo
+.pnpm-store/
+dist-test/
+
+# Tauri generated schemas
+apps/desktop/src-tauri/gen/
+

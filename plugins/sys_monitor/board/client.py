@@ -166,7 +166,7 @@ class MonitorClient:
     def set_endpoint_url(self, url: str) -> str:
         cleaned = url.strip()
         if cleaned and not is_valid_http_url(cleaned):
-            raise ValueError(f"无效的采集端点地址: {url!r}")
+            raise ValueError(f"无效的连接地址: {url!r}")
         with self._lock:
             changed = cleaned != self._config.endpoint_url
             prev_urls = [u for u in self._config.candidate_urls() if u and u != cleaned][:2] if cleaned else []

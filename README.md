@@ -1,47 +1,77 @@
-# Pinea Deck
+# PineaDeck
 
-面向松果 CAM（MaixCAM2 / AX630C）的**独立原生插件平台与桌面管控工作台**。
+面向松果 CAM（MaixCAM2 / AX630C）的跨平台桌面管控工作台、无头守护进程与 Pi 式三切面原生插件平台。
 
-## 核心能力
+## 架构亮点
 
-- **设备连接与硬件管控**：支持 USB 直连与 Wi-Fi 局域网切换、在页面内配置 IP / 端口 / 账号、SSH 密钥或仅内存 `SSH_ASKPASS` 密码登录与一键写入免密公钥（密码永不落盘或回传）；实时监控板端 OS 内存、CMM 显存池、芯片温度与存储，支持安全重启与关机。
-- **浏览器实时投屏与远程操控**：按需拉起板端低延迟画面流，支持鼠标点按/滑动、虚拟 Func 键短按/长按、截图与返回桌面；无观看者 3 秒自动停止采集进程。
-- **原生应用管理与桌面编排**：读取板端全量应用与真实图标（含离线 Lottie 悬停动效），拖拽编排首屏 `3×2` 顺序并记忆续保，内置预装保护与自建应用一键清理。
-- **原生插件平台（`plugins/` + `board_sdk/pinea_board/`）**：
-  - 自动发现 `plugins/*/plugin.yaml` 及本地配置中的外部插件；
-  - 部署时自动将 `board_sdk/pinea_board/`（实心字形画布、触控/Func 键、防掉电配置热重载、多端点轮询、按需扫码相机）内联打包为原生 MaixApp；
-  - 插件可选挂载 PC 端 FastAPI 路由与声明式 `settings_schema`（工作台零前端代码自动渲染配置表单）。
-- **内置首个参考插件 `sys_monitor`**：跨平台采集主机 CPU、内存、Swap、物理网卡、磁盘（适配 macOS APFS）、电池、温度与 GPU，配套 2.4″ `640×480` 深色 Bento 副屏与极简大时钟。
+- **Pi 式分层 Rust 工作区（`crates/`）**：协议模型、跨平台 OS 目录、纯 Rust `russh` 设备直连与流式原子打包、错误隔离插件宿主、Axum HTTP/WS 守护进程逐层解耦；单二进制零外部 `ssh` 可执行文件依赖。
+- **原生桌面工作台（`apps/desktop/`）**：Tauri v2 原生壳（同进程托管 `DaemonRuntime`、系统托盘常驻、单实例保护）+ React/TypeScript 工作台，动态加载插件 ESM 页面、声明式表单与本机回环外部 Web 面板。
+- **无头 CLI（`apps/cli/`）**：`pinea` 跨平台命令行工具，支持独立启动/停止后台守护进程，也支持直接附着桌面端或无头实例查询目录、探测设备、热重载与部署插件。
+- **三切面插件与双端 SDK（`plugins/` + `examples/` + `board_sdk/pinea_board/` + `packages/plugin-sdk/`）**：每个插件按需自由组合 `board`（原生 MaixApp）、`service`（内置或外部托管进程）与 `ui`（动态 ESM / 声明式表单 / 外部回环面板）。仓库内置完整三切面样板 `plugins/sys_monitor/` 与零依赖外部进程示范 `examples/external_process_plugin/`。
 
 ## 快速开始
 
-```bash
-# 1. 创建本地虚拟环境并安装依赖
-make install
+前置依赖：Rust 工具链（`cargo`）、Node.js 20+ 与 `pnpm`；如需运行板端 Python SDK 单测与 lint，准备 Python 3.10+（推荐仓库内 `.venv` 安装 `pyyaml`、`pytest`、`ruff`）。首次运行会自动在操作系统标准配置目录生成 `config.yaml`（支持 `PINEA_DECK_HOME` 覆写）。
 
-# 2. 启动工作台（默认监听 0.0.0.0:8895，管控接口强制仅本机回环访问）
-make run
+```bash
+# 1. 安装前端与插件 SDK 依赖
+pnpm install
+
+# 2. 启动原生桌面工作台（自动构建前端并运行 pinea-deck-desktop）
+make dev
 ```
 
-浏览器打开 `http://127.0.0.1:8895/`，点击顶栏状态胶囊配置板端连接（支持 USB 或 Wi-Fi），在右上角「插件」菜单一键部署 `系统监控副屏` 或调整其采集参数。
+也可以以无头模式运行守护进程并通过 `pinea` CLI 操控（Windows PowerShell 请将 `./target/debug/pinea` 替换为 `.\target\debug\pinea.exe`）：
+
+```bash
+# 构建前端产物、pinea 与 pinea-deck-desktop
+make build
+
+# 终端 1：启动无头守护进程（默认监听 0.0.0.0:8895，管控接口强制仅允许本机回环访问）
+./target/debug/pinea daemon start
+
+# 终端 2：查看跨平台标准目录、设备连接与插件状态
+./target/debug/pinea paths --json
+./target/debug/pinea daemon status --json
+./target/debug/pinea device status --scan
+./target/debug/pinea plugin list
+./target/debug/pinea plugin deploy sys_monitor
+./target/debug/pinea daemon stop
+```
+
+## 目录结构
+
+| 路径 | 职责 |
+| :--- | :--- |
+| `crates/pinea-protocol` | 协议契约、配置模型、三切面插件清单与事件定义（零 IO/GUI 依赖） |
+| `crates/pinea-paths` | macOS / Linux XDG / Windows 标准应用目录与环境变量覆盖 |
+| `crates/pinea-device` | 纯 Rust `russh` 连接与流式归档、凭据管理、端点探测、投屏代理与 MaixApp 原子打包 |
+| `crates/pinea-plugin-host` | 插件发现与错误隔离、配置原子持久化、外部进程托管与受限 ESM 资产服务 |
+| `crates/pinea-daemon` | 统一后台运行时、Axum HTTP/WebSocket 网关、内置 `sys_monitor` 采集与轮转日志中心 |
+| `packages/plugin-sdk` | `@pinea-deck/plugin-sdk` 动态 ESM 插件契约与安全回环 RPC 客户端 |
+| `apps/desktop` | Tauri v2 原生桌面壳与 React + TypeScript 工作台 |
+| `apps/cli` | `pinea` 跨平台命令行工具 |
+| `board_sdk/pinea_board` | 松果 CAM 原生板端 Python SDK（部署时自动内联打包，零全局环境污染） |
+| `plugins/sys_monitor` | 内置三切面参考插件（板端副屏 + 遥测服务 + 动态 ESM 前端） |
+| `examples/external_process_plugin` | 零外部依赖的外部托管进程插件最小范例（健康探活 + 日志流 + 外部 Web 面板） |
+| `tests/` | 板端 SDK 与 `sys_monitor` 板端全生命周期单测 |
 
 ## 常用命令
 
-| 命令 | 说明 |
-| :--- | :--- |
-| `make install` | 创建 `.venv` 并安装运行与开发依赖 |
-| `make run` | 启动 Pinea Deck 基座与插件服务 |
-| `make list-plugins` | 列出全部已发现的内置与外部插件 |
-| `make deploy-plugin PLUGIN=sys_monitor` | 打包并原子部署指定原生插件到松果 CAM |
-| `make lint` | 运行 `ruff` 静态检查与字节码编译校验 |
-| `make test` | 运行全量 `pytest` 单元测试 |
-| `make clean` | 清理缓存与临时运行产物（保留 `.venv` 与 `storage/.gitignore`） |
-| `make clean-venv` | 删除本地 `.venv` |
+| 命令（macOS / Linux） | Windows（PowerShell 等价命令） | 说明 |
+| :--- | :--- | :--- |
+| `make check` | `cargo clippy --workspace --all-targets -- -D warnings; pnpm run check; python -m ruff check board_sdk plugins tests examples` | 静态检查与类型校验 |
+| `make test` | `cargo test --workspace; pnpm run test; python -m pytest tests/test_board_sdk_and_sys_monitor.py` | 全量离线单元测试（含零危险 DOM/CDN 扫描） |
+| `make build` | `pnpm run build; cargo build --workspace` | 构建前端产物与 `pinea`、`pinea-deck-desktop` |
+| `make dev` | `pnpm run build; cargo run -p pinea-deck-desktop` | 构建前端产物并启动 Tauri 原生桌面工作台 |
+| `make run-daemon` | `cargo run -p pinea-cli -- daemon start` | 前台启动无头守护进程 |
+| `make clean` | 手动清理 `packages/*/dist`、`apps/desktop/dist`、`plugins/*/ui/dist` | 清理 Python 与前端构建缓存（保留 `.venv`、`node_modules` 与 `target`） |
 
 ## 延伸文档
 
-- [插件开发指南](docs/插件开发指南.md)：开发新原生 MaixApp 插件、使用 `pinea_board` SDK 与挂载外部插件
+- [插件开发指南](docs/插件开发指南.md)：三切面插件契约、`@pinea-deck/plugin-sdk` 打包规范、`pinea_board` SDK 与外部进程插件 1 分钟接入
 - [松果 CAM 硬件与开发基线](docs/松果CAM硬件与开发基线.md)：实机内存/CMM 约束、实心字体、退出与刷盘铁律
+- [外部进程插件示范](examples/external_process_plugin/plugin.yaml)：直接挂载即可运行、探活、采日志与打开回环状态页的最小范例
 
 ## 许可证
 

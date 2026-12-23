@@ -1,0 +1,195 @@
+/* PineaDeck 极简克制暗/亮双主题设计系统（零外部 CDN / 字体外链） */
+
+:root,
+html.dark {
+  color-scheme: dark;
+  --bg: #111216;
+  --bg-subtle: #16171c;
+  --input-bg: #16171c;
+  --surface: #1a1b21;
+  --surface-2: #22232a;
+  --surface-hover: #272932;
+  --fg: #eceef2;
+  --fg-muted: #9aa0ad;
+  --fg-subtle: #6e7482;
+  --border: rgb(255 255 255 / 0.08);
+  --border-strong: rgb(255 255 255 / 0.15);
+  --accent: #7898ff;
+  --accent-hover: #8ca8ff;
+  --accent-soft: rgb(120 152 255 / 0.14);
+  --accent-border: rgb(120 152 255 / 0.34);
+  --accent-fg: #111216;
+  --ok: #34d399;
+  --ok-soft: rgb(52 211 153 / 0.13);
+  --ok-border: rgb(52 211 153 / 0.32);
+  --warn: #fbbf24;
+  --warn-soft: rgb(251 191 36 / 0.13);
+  --warn-border: rgb(251 191 36 / 0.34);
+  --danger: #fb7185;
+  --danger-soft: rgb(251 113 133 / 0.13);
+  --danger-border: rgb(251 113 133 / 0.34);
+  --track: rgb(255 255 255 / 0.09);
+  --shadow-toast: 0 2px 8px rgb(0 0 0 / 0.38), 0 12px 30px rgb(0 0 0 / 0.46);
+  --shadow-screen: 0 18px 46px rgb(0 0 0 / 0.52);
+  --icon-well-bg: #111216;
+  --icon-well-fg: #7e8494;
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 11px;
+  --radius-lg: 14px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC",
+    "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* 向下透出给动态插件的稳定公共设计令牌 */
+  --pinea-bg: var(--bg);
+  --pinea-surface: var(--surface);
+  --pinea-surface-2: var(--surface-2);
+  --pinea-surface-hover: var(--surface-hover);
+  --pinea-border: var(--border);
+  --pinea-border-strong: var(--border-strong);
+  --pinea-fg: var(--fg);
+  --pinea-fg-muted: var(--fg-muted);
+  --pinea-fg-subtle: var(--fg-subtle);
+  --pinea-accent: var(--accent);
+  --pinea-accent-soft: var(--accent-soft);
+  --pinea-accent-border: var(--accent-border);
+  --pinea-ok: var(--ok);
+  --pinea-ok-soft: var(--ok-soft);
+  --pinea-ok-border: var(--ok-border);
+  --pinea-warn: var(--warn);
+  --pinea-warn-soft: var(--warn-soft);
+  --pinea-warn-border: var(--warn-border);
+  --pinea-danger: var(--danger);
+  --pinea-danger-soft: var(--danger-soft);
+  --pinea-danger-border: var(--danger-border);
+  --pinea-track: var(--track);
+  --pinea-radius-sm: var(--radius-sm);
+  --pinea-radius-md: var(--radius-md);
+  --pinea-radius-lg: var(--radius-lg);
+  --pinea-font-sans: var(--font-sans);
+  --pinea-font-mono: var(--font-mono);
+  --pinea-space-1: 4px;
+  --pinea-space-2: 8px;
+  --pinea-space-3: 12px;
+  --pinea-space-4: 16px;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not(.dark) {
+    color-scheme: light;
+    --bg: #f4f5f7;
+    --bg-subtle: #eef0f3;
+    --input-bg: #ffffff;
+    --surface: #ffffff;
+    --surface-2: #e6e9ef;
+    --surface-hover: #e3e6ee;
+    --fg: #17181c;
+    --fg-muted: #525761;
+    --fg-subtle: #757c88;
+    --border: rgb(23 24 28 / 0.08);
+    --border-strong: rgb(23 24 28 / 0.15);
+    --accent: #2858e6;
+    --accent-hover: #1f4bd1;
+    --accent-soft: rgb(40 88 230 / 0.1);
+    --accent-border: rgb(40 88 230 / 0.28);
+    --accent-fg: #ffffff;
+    --ok: #157a3c;
+    --ok-soft: rgb(21 122 60 / 0.1);
+    --ok-border: rgb(21 122 60 / 0.26);
+    --warn: #b45309;
+    --warn-soft: rgb(180 83 9 / 0.11);
+    --warn-border: rgb(180 83 9 / 0.28);
+    --danger: #c8173f;
+    --danger-soft: rgb(200 23 63 / 0.1);
+    --danger-border: rgb(200 23 63 / 0.26);
+    --track: rgb(23 24 28 / 0.08);
+    --shadow-toast: 0 2px 6px rgb(23 24 28 / 0.06), 0 10px 26px rgb(23 24 28 / 0.1);
+    --shadow-screen: 0 2px 8px rgb(23 24 28 / 0.08);
+    --icon-well-bg: #eff1f5;
+    --icon-well-fg: #525761;
+  }
+}
+
+html.light {
+  color-scheme: light;
+  --bg: #f4f5f7;
+  --bg-subtle: #eef0f3;
+  --input-bg: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #e6e9ef;
+  --surface-hover: #e3e6ee;
+  --fg: #17181c;
+  --fg-muted: #525761;
+  --fg-subtle: #757c88;
+  --border: rgb(23 24 28 / 0.08);
+  --border-strong: rgb(23 24 28 / 0.15);
+  --accent: #2858e6;
+  --accent-hover: #1f4bd1;
+  --accent-soft: rgb(40 88 230 / 0.1);
+  --accent-border: rgb(40 88 230 / 0.28);
+  --accent-fg: #ffffff;
+  --ok: #157a3c;
+  --ok-soft: rgb(21 122 60 / 0.1);
+  --ok-border: rgb(21 122 60 / 0.26);
+  --warn: #b45309;
+  --warn-soft: rgb(180 83 9 / 0.11);
+  --warn-border: rgb(180 83 9 / 0.28);
+  --danger: #c8173f;
+  --danger-soft: rgb(200 23 63 / 0.1);
+  --danger-border: rgb(200 23 63 / 0.26);
+  --track: rgb(23 24 28 / 0.08);
+  --shadow-toast: 0 2px 6px rgb(23 24 28 / 0.06), 0 10px 26px rgb(23 24 28 / 0.1);
+  --shadow-screen: 0 2px 8px rgb(23 24 28 / 0.08);
+  --icon-well-bg: #eff1f5;
+  --icon-well-fg: #525761;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-color: var(--border);
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  background: var(--bg);
+  color: var(--fg);
+  overflow-x: clip;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}

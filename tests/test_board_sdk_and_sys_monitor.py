@@ -19,7 +19,17 @@ for p in (str(SDK_ROOT), str(MONITOR_BOARD_DIR)):
 
 from client import MonitorClient, MonitorConfig, MonitorSnapshot  # noqa: E402
 from main import SysMonitorBoardApp  # noqa: E402
-from pinea_board.canvas import MaixCanvas, RecordingCanvas, SCREEN_H, SCREEN_W  # noqa: E402
+from pinea_board.canvas import (  # noqa: E402
+    COLOR_CYAN,
+    COLOR_GREEN,
+    COLOR_TRACK,
+    MaixCanvas,
+    RecordingCanvas,
+    Rect,
+    SCREEN_H,
+    SCREEN_W,
+    draw_sparkline,
+)
 from pinea_board.config_store import JsonConfigStore, is_valid_http_url  # noqa: E402
 from pinea_board.input import FuncKeyTracker, TouchDebouncer  # noqa: E402
 from pinea_board.qr_scanner import BTN_QR_CANCEL_BOTTOM, QR_VIEW_RECT  # noqa: E402
@@ -351,3 +361,350 @@ def test_sys_monitor_ui_geometry_and_full_app_qr_lifecycle(tmp_path: Path, monke
     assert app.step() is False
     app.close()
     assert disp.closed and ts.closed
+
+
+def test_draw_sparkline_isolated_point_and_none_gaps() -> None:
+    box = Rect(20, 120, 260, 60)
+
+    # 1. 单数据点：严禁伪造全宽横线，无多余内层外框，必须在真实坐标绘制实心方点
+    single_canvas = RecordingCanvas()
+    draw_sparkline(single_canvas, box, [((50.0,), COLOR_GREEN)], max_value=100.0, right_label="30s")
+    assert all(r["fill"] for r in single_canvas.rects)
+    data_lines = [line for line in single_canvas.lines if line["color"] == COLOR_GREEN]
+    ref_lines = [line for line in single_canvas.lines if line["color"] == COLOR_TRACK]
+    assert data_lines == []
+    assert len(ref_lines) == 2
+    assert len(single_canvas.rects) == 1
+    dot = single_canvas.rects[0]
+    assert dot["color"] == COLOR_GREEN and dot["radius"] == 0 and dot["w"] == dot["h"] >= 4
+    assert box.x <= dot["x"] and dot["x"] + dot["w"] <= box.right
+    assert box.y <= dot["y"] and dot["y"] + dot["h"] <= box.bottom
+
+    # 2. 含 None 空缺与中间孤立点：不跨缺口连线，孤立点位于真实横坐标并绘制方点
+    gap_canvas = RecordingCanvas()
+    series: tuple[float | None, ...] = (20.0, 40.0, None, 80.0, None, 30.0, 60.0)
+    draw_sparkline(gap_canvas, box, [(series, COLOR_CYAN)], max_value=100.0)
+    assert all(r["fill"] for r in gap_canvas.rects)
+    gap_data_lines = [line for line in gap_canvas.lines if line["color"] == COLOR_CYAN]
+    assert len(gap_data_lines) == 2
+    assert len(gap_canvas.rects) == 5
+    # 孤立点 idx=3 在 7 点序列正中，中心横坐标应等于 box.cx
+    isolated_dots = [r for r in gap_canvas.rects if r["w"] == 5]
+    assert len(isolated_dots) == 1
+    iso = isolated_dots[0]
+    assert abs((iso["x"] + iso["w"] // 2) - box.cx) <= 1
+    # 确认两条数据线分别位于孤立点左右，绝不跨缺口连接
+    assert gap_data_lines[0]["x2"] < iso["x"]
+    assert gap_data_lines[1]["x1"] > iso["x"] + iso["w"]
+
+    # 3. 全 None / 非有限值安全跳过，密集序列合理步长绘制方点
+    empty_canvas = RecordingCanvas()
+    draw_sparkline(empty_canvas, box, [((None, float("nan"), float("inf")), COLOR_GREEN)], max_value=100.0)
+    assert empty_canvas.rects == []
+    assert [line for line in empty_canvas.lines if line["color"] == COLOR_GREEN] == []
+
+    dense_canvas = RecordingCanvas()
+    dense_values = tuple(float(i % 100) for i in range(90))
+    draw_sparkline(dense_canvas, box, [(dense_values, COLOR_GREEN)], max_value=100.0)
+    dense_lines = [line for line in dense_canvas.lines if line["color"] == COLOR_GREEN]
+    assert len(dense_lines) == 89
+    assert 4 <= len(dense_canvas.rects) < len(dense_values)
+
+
+def test_monitor_ui_terminology_no_middle_dot_and_disconnect_gap() -> None:
+    forbidden_terms = (
+        "·",
+        "采集端点",
+        "采集地址",
+        "自动退避重连中",
+        "松果桌面",
+        "BENTO",
+        "CLOCK",
+        "MEMORY",
+        "NETWORK",
+        "TEMP & GPU",
+        "DISK & LOAD",
+    )
+    now = datetime(2026, 12, 22, 21, 10, 0)
+
+    def _make_snap(
+        *,
+        version: int,
+        connected: bool,
+        status: str,
+        view_mode: str = "bento",
+        pinned_nic: str = "",
+        active_nic: str = "en8",
+        last_ok_ts: float = 1.0,
+        endpoint_url: str = "http://192.168.1.14:8895/api/plugins/sys_monitor/telemetry",
+        data: dict[str, Any] | None = None,
+        cpu_history: tuple[float | None, ...] = (20.0, 35.0),
+        net_rx_history: tuple[int | None, ...] = (1000, 2000),
+        net_tx_history: tuple[int | None, ...] = (500, 1000),
+    ) -> MonitorSnapshot:
+        return MonitorSnapshot(
+            endpoint_url=endpoint_url,
+            view_mode=view_mode,
+            pinned_nic=pinned_nic,
+            status=status,
+            connected=connected,
+            last_error="",
+            last_ok_ts=last_ok_ts,
+            retry_in_s=3.0,
+            version=version,
+            data=data,
+            active_nic=active_nic,
+            available_nics=("en8", "en0"),
+            cpu_history=cpu_history,  # type: ignore[arg-type]
+            net_rx_history=net_rx_history,  # type: ignore[arg-type]
+            net_tx_history=net_tx_history,  # type: ignore[arg-type]
+        )
+
+    # 1. 校验概览视图（磁盘负载与温度显卡两种副卡）、时钟视图、离线态与设置弹窗文案规范
+    temp_gpu_payload = _sample_payload()
+    temp_gpu_payload["temp"] = {"cpu": [62.0, 68.0]}
+    temp_gpu_payload["gpu"] = [{"name": "RTX 4090", "load": 45.0, "temp_c": 58.0, "mem_used_mb": 4096.0, "mem_total_mb": 24576.0, "mem_percent": 16.7}]
+    temp_only_payload = _sample_payload()
+    temp_only_payload["temp"] = {"cpu": [55.0, 60.0]}
+
+    scenarios = [
+        _make_snap(version=1, connected=True, status="online", view_mode="bento", data=_sample_payload()),
+        _make_snap(version=2, connected=True, status="online", view_mode="bento", data=temp_gpu_payload),
+        _make_snap(version=3, connected=True, status="online", view_mode="bento", data=temp_only_payload),
+        _make_snap(version=4, connected=True, status="online", view_mode="clock", data=_sample_payload()),
+        _make_snap(version=5, connected=False, status="offline", view_mode="clock", data=None),
+        _make_snap(version=6, connected=False, status="unconfigured", view_mode="bento", endpoint_url="", data=None),
+        _make_snap(version=7, connected=False, status="connecting", view_mode="bento", data=None),
+        _make_snap(version=8, connected=False, status="offline", view_mode="bento", data=None),
+    ]
+
+    all_rendered: list[str] = []
+    for snap in scenarios:
+        ui = MonitorUI()
+        canvas = RecordingCanvas()
+        ui.render(canvas, snap, now=now)
+        texts = canvas.all_text_strings()
+        all_rendered.extend(texts)
+        for text in texts:
+            for term in forbidden_terms:
+                assert term not in text, f"发现禁止文案/符号 {term!r} 于 {text!r}"
+
+    # 设置弹窗同样校验术语规范
+    settings_ui = MonitorUI()
+    settings_ui.overlay = "settings"
+    settings_canvas = RecordingCanvas()
+    settings_ui.render(settings_canvas, scenarios[-1], now=now)
+    settings_texts = settings_canvas.all_text_strings()
+    all_rendered.extend(settings_texts)
+    for text in settings_texts:
+        for term in forbidden_terms:
+            assert term not in text, f"设置弹窗发现禁止文案/符号 {term!r} 于 {text!r}"
+
+    joined = "\n".join(all_rendered)
+    assert "监控服务" in joined
+    assert "连接地址" in joined
+    assert "正在重连" in joined
+    assert "返回设备桌面" in joined
+    assert "处理器" in joined
+    assert "内存" in joined
+    assert "磁盘与负载" in joined
+
+    # 2. 断连写入 None 空缺，恢复首帧展示孤立点（不跨越断连缺口连线），且切视图/切网卡不复制孤立点
+    gap_ui = MonitorUI()
+    c1 = RecordingCanvas()
+    gap_ui.render(
+        c1,
+        _make_snap(
+            version=1,
+            connected=True,
+            status="online",
+            last_ok_ts=10.0,
+            data=_sample_payload(cpu_pct=35.0),
+            cpu_history=(20.0, 35.0),
+            net_rx_history=(1000, 2000),
+            net_tx_history=(500, 1000),
+        ),
+        now=now,
+    )
+    # 离线发生，随后离线态切换视图不应重复追加 None
+    gap_ui.render(
+        c1,
+        _make_snap(
+            version=2,
+            connected=False,
+            status="offline",
+            last_ok_ts=10.0,
+            data=None,
+            cpu_history=(20.0, 35.0),
+            net_rx_history=(1000, 2000),
+            net_tx_history=(500, 1000),
+        ),
+        now=now,
+    )
+    gap_ui.render(
+        c1,
+        _make_snap(
+            version=3,
+            connected=False,
+            status="offline",
+            view_mode="clock",
+            last_ok_ts=10.0,
+            data=None,
+            cpu_history=(20.0, 35.0),
+            net_rx_history=(1000, 2000),
+            net_tx_history=(500, 1000),
+        ),
+        now=now,
+    )
+    assert tuple(gap_ui._cpu_series) == (20.0, 35.0, None)
+    assert tuple(gap_ui._net_rx_series) == (1000.0, 2000.0, None)
+
+    # 重连后收到 1 个新采样：形成孤立单点
+    c_reconnected = RecordingCanvas()
+    gap_ui.render(
+        c_reconnected,
+        _make_snap(
+            version=4,
+            connected=True,
+            status="online",
+            view_mode="bento",
+            last_ok_ts=15.0,
+            data=_sample_payload(cpu_pct=75.0),
+            cpu_history=(20.0, 35.0, 75.0),
+            net_rx_history=(1000, 2000, 2500),
+            net_tx_history=(500, 1000, 1200),
+        ),
+        now=now,
+    )
+    assert tuple(gap_ui._cpu_series) == (20.0, 35.0, None, 75.0)
+    assert tuple(gap_ui._net_rx_series) == (1000.0, 2000.0, None, 2500.0)
+    isolated_cpu_markers = [r for r in c_reconnected.rects if r["w"] == 5 and r["h"] == 5 and r["radius"] == 0]
+    assert len(isolated_cpu_markers) >= 1
+
+    # 在线态 toggle_view_mode / cycle_nic 仅 bump version 而无新采样：严禁复制 75.0 孤立点
+    gap_ui.render(
+        c1,
+        _make_snap(
+            version=5,
+            connected=True,
+            status="online",
+            view_mode="clock",
+            last_ok_ts=15.0,
+            data=_sample_payload(cpu_pct=75.0),
+            cpu_history=(20.0, 35.0, 75.0),
+            net_rx_history=(1000, 2000, 2500),
+            net_tx_history=(500, 1000, 1200),
+        ),
+        now=now,
+    )
+    assert tuple(gap_ui._cpu_series) == (20.0, 35.0, None, 75.0)
+    assert tuple(gap_ui._net_rx_series) == (1000.0, 2000.0, None, 2500.0)
+
+    gap_ui.render(
+        c1,
+        _make_snap(
+            version=6,
+            connected=True,
+            status="online",
+            view_mode="bento",
+            pinned_nic="en0",
+            active_nic="en0",
+            last_ok_ts=15.0,
+            data=_sample_payload(cpu_pct=75.0),
+            cpu_history=(20.0, 35.0, 75.0),
+            net_rx_history=(200_000,),
+            net_tx_history=(50_000,),
+        ),
+        now=now,
+    )
+    assert tuple(gap_ui._cpu_series) == (20.0, 35.0, None, 75.0)
+    assert tuple(gap_ui._net_rx_series) == (200_000.0,)
+
+    # 真正的新采样到达时正常追加
+    gap_ui.render(
+        c1,
+        _make_snap(
+            version=7,
+            connected=True,
+            status="online",
+            view_mode="bento",
+            pinned_nic="en0",
+            active_nic="en0",
+            last_ok_ts=16.0,
+            data=_sample_payload(cpu_pct=80.0),
+            cpu_history=(20.0, 35.0, 75.0, 80.0),
+            net_rx_history=(200_000, 220_000),
+            net_tx_history=(50_000, 60_000),
+        ),
+        now=now,
+    )
+    assert tuple(gap_ui._cpu_series) == (20.0, 35.0, None, 75.0, 80.0)
+
+    # 兼容快照历史本身包含 None 的情况，计算网速峰值不报错
+    c_none = RecordingCanvas()
+    MonitorUI().render(
+        c_none,
+        _make_snap(
+            version=1,
+            connected=True,
+            status="online",
+            data=_sample_payload(),
+            cpu_history=(20.0, None, 40.0),
+            net_rx_history=(1000, None, 2500),
+            net_tx_history=(500, None, 1200),
+        ),
+        now=now,
+    )
+    assert any(r["w"] == 5 and r["h"] == 5 and r["radius"] == 0 for r in c_none.rects)
+
+
+def test_board_long_chinese_error_fits_pixel_width_and_client_terminology(tmp_path: Path) -> None:
+    from ui import OFFLINE_CARD_RECT, SETTINGS_MODAL_RECT
+
+    client = MonitorClient(tmp_path / "data" / "config.json")
+    with pytest.raises(ValueError, match="无效的连接地址") as exc_info:
+        client.set_endpoint_url("ftp://192.168.1.10/telemetry")
+    assert "采集端点" not in str(exc_info.value)
+
+    long_cn_error = "连接本机监控服务失败：无法建立本地局域网套接字连接，请检查防火墙与电脑端服务状态是否正常运行"
+    long_url = "http://192.168.100.200:8895/api/plugins/sys_monitor/telemetry?very_long_endpoint_query_string=1234567890"
+    offline_snap = MonitorSnapshot(
+        endpoint_url=long_url,
+        view_mode="bento",
+        pinned_nic="",
+        status="offline",
+        connected=False,
+        last_error=long_cn_error,
+        last_ok_ts=0.0,
+        retry_in_s=5.0,
+        version=1,
+        data=None,
+        active_nic="",
+        available_nics=(),
+        cpu_history=(),
+        net_rx_history=(),
+        net_tx_history=(),
+    )
+
+    ui = MonitorUI()
+    canvas = RecordingCanvas()
+    ui.render(canvas, offline_snap, now=datetime(2026, 12, 23, 12, 0, 0))
+    err_items = [item for item in canvas.texts if item["size"] == 16 and item["text"].startswith("连接本机监控")]
+    assert len(err_items) == 1
+    assert err_items[0]["text"].endswith("…")
+    measured_err_w, _ = canvas.measure_text(err_items[0]["text"], size=16)
+    assert measured_err_w <= OFFLINE_CARD_RECT.w - 40
+
+    url_items = [item for item in canvas.texts if item["size"] == 15 and item["text"].startswith("http://")]
+    assert len(url_items) == 1
+    measured_url_w, _ = canvas.measure_text(url_items[0]["text"], size=15)
+    assert measured_url_w <= OFFLINE_CARD_RECT.w - 80
+
+    # 设置弹窗长地址同样受像素宽度约束
+    ui.overlay = "settings"
+    modal_canvas = RecordingCanvas()
+    ui.render(modal_canvas, offline_snap, now=datetime(2026, 12, 23, 12, 0, 0))
+    modal_url_items = [item for item in modal_canvas.texts if item["size"] == 14 and item["text"].startswith("http://")]
+    assert len(modal_url_items) == 1
+    measured_modal_url_w, _ = modal_canvas.measure_text(modal_url_items[0]["text"], size=14)
+    assert measured_modal_url_w <= SETTINGS_MODAL_RECT.w - 40

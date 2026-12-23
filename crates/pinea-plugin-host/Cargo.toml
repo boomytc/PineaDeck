@@ -1,0 +1,26 @@
+[package]
+name = "pinea-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PineaDeck 插件发现、配置持久化、外部进程托管与动态 UI 资产解析引擎"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+pinea-device = { workspace = true }
+pinea-protocol = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

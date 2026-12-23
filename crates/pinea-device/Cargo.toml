@@ -1,0 +1,32 @@
+[package]
+name = "pinea-device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PineaDeck 纯 Rust 松果 CAM（MaixCAM2 / AX630C）设备通信、应用管控、打包部署与实时投屏层"
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+directories.workspace = true
+flate2.workspace = true
+if-addrs.workspace = true
+keyring.workspace = true
+pinea-paths.workspace = true
+pinea-protocol.workspace = true
+russh.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

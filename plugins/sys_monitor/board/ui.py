@@ -1,7 +1,9 @@
-"""sys_monitor 2.4″ 640×480 深色 Bento 与极简大时钟视图渲染器（基于 pinea_board SDK）。"""
+"""sys_monitor 2.4″ 640×480 深色概览与极简大时钟视图渲染器（基于 pinea_board SDK）。"""
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Sequence
 from datetime import datetime
 import math
 from typing import Any
@@ -35,6 +37,7 @@ from pinea_board.canvas import (
 from pinea_board.qr_scanner import BTN_QR_CANCEL_BOTTOM, BTN_QR_CANCEL_TOP, draw_qr_overlay
 
 WEEKDAY_ZH: tuple[str, ...] = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+UI_HISTORY_LEN = 30
 
 TOP_BAR_RECT = Rect(0, 0, SCREEN_W, TOP_BAR_H)
 SETTINGS_BTN_RECT = Rect(SCREEN_W - 52, 0, 52, TOP_BAR_H)
@@ -181,15 +184,24 @@ def format_battery(battery: dict[str, Any] | None) -> tuple[str, RGB]:
 
 def format_load(load: list[float] | tuple[float, ...] | None) -> str:
     if not load:
-        return "-- · -- · --"
+        return "--  --  --"
     padded = [f"{float(load[i]):.2f}" if i < len(load) else "--" for i in range(3)]
-    return " · ".join(padded)
+    return "  ".join(padded)
 
 
 def format_vram(mem_used_mb: float, mem_total_mb: float) -> str:
     if mem_total_mb <= 0:
-        return "VRAM --"
-    return f"VRAM {max(0.0, mem_used_mb) / 1024.0:.1f} / {mem_total_mb / 1024.0:.1f} GB"
+        return "显存 --"
+    return f"显存 {max(0.0, mem_used_mb) / 1024.0:.1f} / {mem_total_mb / 1024.0:.1f} GB"
+
+
+def _to_float_series(values: Sequence[float | int | None]) -> list[float | None]:
+    return [None if val is None else float(val) for val in values]
+
+
+def _max_numeric(values: Sequence[float | int | None], *, default: float = 0.0) -> float:
+    nums = [float(val) for val in values if val is not None and math.isfinite(float(val))]
+    return max(nums) if nums else default
 
 
 def select_aux_mode(data: dict[str, Any] | None) -> str:
@@ -203,11 +215,97 @@ def select_aux_mode(data: dict[str, Any] | None) -> str:
 class MonitorUI:
     """sys_monitor 状态管理、触控命中判定与全视图渲染器。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, history_len: int = UI_HISTORY_LEN) -> None:
         self.overlay: str = "none"  # "none" | "settings" | "qr_scan"
         self.qr_status_text: str = "请对准配对二维码"
         self.qr_is_error: bool = False
         self.qr_is_success: bool = False
+        self._history_len = max(2, int(history_len))
+        self._cpu_series: deque[float | None] = deque(maxlen=self._history_len)
+        self._net_rx_series: deque[float | None] = deque(maxlen=self._history_len)
+        self._net_tx_series: deque[float | None] = deque(maxlen=self._history_len)
+        self._last_version: int | None = None
+        self._last_endpoint: str = ""
+        self._last_nic: str = ""
+        self._last_ok_ts: float | None = None
+        self._last_view_mode: str = ""
+        self._last_pinned_nic: str = ""
+        self._last_connected: bool | None = None
+        self._last_snap_cpu: tuple[float | None, ...] = ()
+        self._last_snap_rx: tuple[float | None, ...] = ()
+        self._last_snap_tx: tuple[float | None, ...] = ()
+
+    def _sync_history(self, snapshot: MonitorSnapshot) -> None:
+        endpoint_changed = bool(self._last_endpoint and snapshot.endpoint_url != self._last_endpoint)
+        nic_changed = snapshot.active_nic != self._last_nic
+        version_changed = self._last_version is None or snapshot.version != self._last_version
+        ui_pref_changed = (
+            snapshot.view_mode != self._last_view_mode or snapshot.pinned_nic != self._last_pinned_nic
+        )
+
+        snap_cpu = tuple(_to_float_series(snapshot.cpu_history))
+        snap_rx = tuple(_to_float_series(snapshot.net_rx_history))
+        snap_tx = tuple(_to_float_series(snapshot.net_tx_history))
+
+        if self._last_version is None or endpoint_changed:
+            self._cpu_series = deque(snap_cpu[-self._history_len :], maxlen=self._history_len)
+            self._net_rx_series = deque(snap_rx[-self._history_len :], maxlen=self._history_len)
+            self._net_tx_series = deque(snap_tx[-self._history_len :], maxlen=self._history_len)
+            if not snapshot.connected:
+                if self._cpu_series and self._cpu_series[-1] is not None:
+                    self._cpu_series.append(None)
+                if self._net_rx_series and self._net_rx_series[-1] is not None:
+                    self._net_rx_series.append(None)
+                if self._net_tx_series and self._net_tx_series[-1] is not None:
+                    self._net_tx_series.append(None)
+        elif not snapshot.connected:
+            just_disconnected = self._last_connected is True
+            offline_poll_tick = version_changed and not ui_pref_changed
+            if just_disconnected or offline_poll_tick:
+                if self._cpu_series:
+                    self._cpu_series.append(None)
+                if self._net_rx_series:
+                    self._net_rx_series.append(None)
+                if self._net_tx_series:
+                    self._net_tx_series.append(None)
+        else:
+            ts_advanced = snapshot.last_ok_ts != self._last_ok_ts
+            just_reconnected = self._last_connected is False
+            cpu_sample_arrived = bool(snap_cpu) and (
+                ts_advanced or just_reconnected or snap_cpu != self._last_snap_cpu
+            )
+            rx_sample_arrived = bool(snap_rx) and (
+                ts_advanced or just_reconnected or snap_rx != self._last_snap_rx
+            )
+            tx_sample_arrived = bool(snap_tx) and (
+                ts_advanced or just_reconnected or snap_tx != self._last_snap_tx
+            )
+
+            if any(val is None for val in snap_cpu) or not any(val is None for val in self._cpu_series):
+                self._cpu_series = deque(snap_cpu[-self._history_len :], maxlen=self._history_len)
+            elif cpu_sample_arrived:
+                self._cpu_series.append(snap_cpu[-1])
+
+            if nic_changed or any(val is None for val in snap_rx) or not any(val is None for val in self._net_rx_series):
+                self._net_rx_series = deque(snap_rx[-self._history_len :], maxlen=self._history_len)
+            elif rx_sample_arrived:
+                self._net_rx_series.append(snap_rx[-1])
+
+            if nic_changed or any(val is None for val in snap_tx) or not any(val is None for val in self._net_tx_series):
+                self._net_tx_series = deque(snap_tx[-self._history_len :], maxlen=self._history_len)
+            elif tx_sample_arrived:
+                self._net_tx_series.append(snap_tx[-1])
+
+        self._last_version = snapshot.version
+        self._last_endpoint = snapshot.endpoint_url
+        self._last_nic = snapshot.active_nic
+        self._last_ok_ts = snapshot.last_ok_ts
+        self._last_view_mode = snapshot.view_mode
+        self._last_pinned_nic = snapshot.pinned_nic
+        self._last_connected = snapshot.connected
+        self._last_snap_cpu = snap_cpu
+        self._last_snap_rx = snap_rx
+        self._last_snap_tx = snap_tx
 
     def close_overlay(self) -> None:
         self.overlay = "none"
@@ -276,13 +374,14 @@ class MonitorUI:
         qr_frame: Any = None,
     ) -> None:
         current_dt = now or datetime.now()
+        self._sync_history(snapshot)
         canvas.clear(COLOR_BG)
 
         if self.overlay == "qr_scan":
             draw_qr_overlay(
                 canvas,
                 qr_frame=qr_frame,
-                title="扫码配对主机",
+                title="扫码连接电脑",
                 feedback=self.qr_status_text,
                 feedback_is_error=self.qr_is_error,
                 feedback_is_success=self.qr_is_success,
@@ -305,7 +404,7 @@ class MonitorUI:
         canvas.draw_line(0, TOP_BAR_H - 1, SCREEN_W, TOP_BAR_H - 1, COLOR_BORDER, thickness=1)
 
         if snapshot.status == "online" and snapshot.connected:
-            dot_color, host_label = COLOR_GREEN, (snapshot.data or {}).get("host") or "Online"
+            dot_color, host_label = COLOR_GREEN, (snapshot.data or {}).get("host") or "已连接"
         elif snapshot.status == "connecting":
             dot_color, host_label = COLOR_AMBER, "连接中"
         elif snapshot.status == "unconfigured":
@@ -327,7 +426,7 @@ class MonitorUI:
         if bat_text:
             canvas.draw_text(SETTINGS_BTN_RECT.x - 10, 14, bat_text, bat_color, size=18, align="right")
         else:
-            mode_tag = "CLOCK" if snapshot.view_mode == "clock" else "BENTO"
+            mode_tag = "时钟" if snapshot.view_mode == "clock" else "概览"
             canvas.draw_text(SETTINGS_BTN_RECT.x - 10, 15, mode_tag, COLOR_MUTED, size=15, align="right")
 
         gear_color = COLOR_CYAN if self.overlay == "settings" else COLOR_MUTED
@@ -349,9 +448,9 @@ class MonitorUI:
 
         pad = 14
         inner_w = rect.w - pad * 2
-        canvas.draw_text(rect.x + pad, rect.y + 10, "CPU", COLOR_MUTED, size=15, align="left")
+        canvas.draw_text(rect.x + pad, rect.y + 10, "处理器", COLOR_MUTED, size=15, align="left")
         if core_count > 0:
-            canvas.draw_text(rect.right - pad, rect.y + 10, f"{core_count}C", COLOR_MUTED, size=15, align="right")
+            canvas.draw_text(rect.right - pad, rect.y + 10, f"{core_count} 核", COLOR_MUTED, size=15, align="right")
 
         canvas.draw_text(rect.x + pad, rect.y + 30, format_percent(pct, decimals=1), threshold_color(pct), size=38)
 
@@ -381,7 +480,7 @@ class MonitorUI:
             draw_progress_bar(canvas, Rect(rect.x + pad, bars_y + 14, inner_w, 16), pct, threshold_color(pct), radius=4)
 
         spark_rect = Rect(rect.x + pad, rect.y + 136, inner_w, 48)
-        draw_sparkline(canvas, spark_rect, [(snapshot.cpu_history, threshold_color(pct))], max_value=100.0, right_label="30s")
+        draw_sparkline(canvas, spark_rect, [(tuple(self._cpu_series), threshold_color(pct))], max_value=100.0, right_label="30s")
 
     def _render_mem_card(self, canvas: DrawCanvas, rect: Rect, data: dict[str, Any]) -> None:
         draw_card(canvas, rect, radius=10)
@@ -393,24 +492,24 @@ class MonitorUI:
 
         pad = 14
         inner_w = rect.w - pad * 2
-        canvas.draw_text(rect.x + pad, rect.y + 10, "MEMORY", COLOR_MUTED, size=15)
-        canvas.draw_text(rect.right - pad, rect.y + 10, "RAM", COLOR_MUTED, size=15, align="right")
+        canvas.draw_text(rect.x + pad, rect.y + 10, "内存", COLOR_MUTED, size=15)
         canvas.draw_text(rect.x + pad, rect.y + 30, format_percent(pct, decimals=1), threshold_color(pct), size=38)
 
         draw_progress_bar(canvas, Rect(rect.x + pad, rect.y + 84, inner_w, 18), pct, threshold_color(pct), radius=4)
         canvas.draw_text(rect.x + pad, rect.y + 110, format_gb_pair(used, total), COLOR_TEXT, size=19)
 
-        swap_y = rect.y + 146
-        canvas.draw_text(rect.x + pad, swap_y, "SWAP", COLOR_MUTED, size=14)
-        swap_info = f"{format_gb_pair(swap_used, swap_total)} ({int(round(swap_pct))}%)" if swap_total > 0 else "未启用"
-        canvas.draw_text(rect.right - pad, swap_y, swap_info, COLOR_MUTED, size=14, align="right")
-        draw_progress_bar(
-            canvas,
-            Rect(rect.x + pad, rect.y + 170, inner_w, 10),
-            swap_pct if swap_total > 0 else 0.0,
-            COLOR_CYAN if swap_pct < 60.0 else threshold_color(swap_pct),
-            radius=4,
-        )
+        if swap_total > 0:
+            swap_y = rect.y + 146
+            canvas.draw_text(rect.x + pad, swap_y, "交换内存", COLOR_MUTED, size=14)
+            swap_info = f"{format_gb_pair(swap_used, swap_total)} ({int(round(swap_pct))}%)"
+            canvas.draw_text(rect.right - pad, swap_y, swap_info, COLOR_MUTED, size=14, align="right")
+            draw_progress_bar(
+                canvas,
+                Rect(rect.x + pad, rect.y + 170, inner_w, 10),
+                swap_pct,
+                COLOR_CYAN if swap_pct < 60.0 else threshold_color(swap_pct),
+                radius=4,
+            )
 
     def _render_net_card(self, canvas: DrawCanvas, rect: Rect, snapshot: MonitorSnapshot) -> None:
         draw_card(canvas, rect, radius=10)
@@ -421,7 +520,7 @@ class MonitorUI:
 
         pad = 14
         inner_w = rect.w - pad * 2
-        title = f"NET · {truncate_text(nic, 10)}" if nic else "NETWORK"
+        title = f"网络  {truncate_text(nic, 10)}" if nic else "网络"
         canvas.draw_text(rect.x + pad, rect.y + 10, title, COLOR_MUTED, size=15)
 
         if len(snapshot.available_nics) > 1:
@@ -437,13 +536,15 @@ class MonitorUI:
         canvas.draw_text(rect.x + pad, rect.y + 38, f"↑ {format_speed(tx)}", COLOR_CYAN, size=26)
         canvas.draw_text(rect.x + pad, rect.y + 74, f"↓ {format_speed(rx)}", COLOR_GREEN, size=26)
 
-        peak = max(1024, max(snapshot.net_rx_history, default=0), max(snapshot.net_tx_history, default=0), rx, tx)
+        tx_series = tuple(self._net_tx_series)
+        rx_series = tuple(self._net_rx_series)
+        peak = max(1024.0, _max_numeric(rx_series), _max_numeric(tx_series), float(rx), float(tx))
         spark_rect = Rect(rect.x + pad, rect.y + 116, inner_w, 68)
         draw_sparkline(
             canvas,
             spark_rect,
-            [(tuple(float(v) for v in snapshot.net_tx_history), COLOR_CYAN), (tuple(float(v) for v in snapshot.net_rx_history), COLOR_GREEN)],
-            max_value=float(peak),
+            [(tx_series, COLOR_CYAN), (rx_series, COLOR_GREEN)],
+            max_value=peak,
             right_label=format_short_speed(peak),
         )
 
@@ -461,20 +562,30 @@ class MonitorUI:
         gpus: list[dict[str, Any]] = list(data.get("gpu") or [])
         gpu = gpus[0] if gpus else None
 
-        canvas.draw_text(rect.x + pad, rect.y + 10, "TEMP & GPU", COLOR_MUTED, size=15)
-        right_tag = truncate_text(str(gpu.get("name", "GPU")), 12) if gpu else "CPU"
+        if cpu_temps and gpu:
+            card_title = "温度与显卡"
+            right_tag = fit_text_width(canvas, str(gpu.get("name", "显卡")), size=14, max_width=inner_w - 92)
+        elif cpu_temps:
+            card_title = "温度"
+            right_tag = "处理器"
+        else:
+            card_title = "显卡"
+            right_tag = fit_text_width(canvas, str((gpu or {}).get("name", "显卡")), size=14, max_width=inner_w - 56)
+
+        canvas.draw_text(rect.x + pad, rect.y + 10, card_title, COLOR_MUTED, size=15)
         canvas.draw_text(rect.right - pad, rect.y + 10, right_tag, COLOR_MUTED, size=14, align="right")
 
         if cpu_temps and gpu:
             max_temp = max(cpu_temps)
             canvas.draw_text(rect.x + pad, rect.y + 34, f"{max_temp:.0f}°C", temp_color(max_temp), size=34)
-            canvas.draw_text(rect.right - pad, rect.y + 44, "CPU 温度", COLOR_MUTED, size=15, align="right")
+            canvas.draw_text(rect.right - pad, rect.y + 44, "处理器温度", COLOR_MUTED, size=15, align="right")
             draw_progress_bar(canvas, Rect(rect.x + pad, rect.y + 80, inner_w, 10), min(100.0, max_temp), temp_color(max_temp), radius=4)
 
             gpu_load = float(gpu.get("load", 0.0))
             gpu_temp = gpu.get("temp_c")
-            gpu_line = f"GPU {int(round(gpu_load))}%" + (f" · {float(gpu_temp):.0f}°C" if gpu_temp is not None else "")
-            canvas.draw_text(rect.x + pad, rect.y + 102, gpu_line, threshold_color(gpu_load), size=22)
+            canvas.draw_text(rect.x + pad, rect.y + 102, f"显卡 {int(round(gpu_load))}%", threshold_color(gpu_load), size=22)
+            if gpu_temp is not None:
+                canvas.draw_text(rect.right - pad, rect.y + 104, f"{float(gpu_temp):.0f}°C", temp_color(float(gpu_temp)), size=20, align="right")
             draw_progress_bar(canvas, Rect(rect.x + pad, rect.y + 136, inner_w, 12), gpu_load, threshold_color(gpu_load), radius=4)
             canvas.draw_text(rect.x + pad, rect.y + 158, format_vram(float(gpu.get("mem_used_mb", 0.0)), float(gpu.get("mem_total_mb", 0.0))), COLOR_MUTED, size=15)
             return
@@ -484,9 +595,10 @@ class MonitorUI:
             avg_temp = sum(cpu_temps) / len(cpu_temps)
             canvas.draw_text(rect.x + pad, rect.y + 34, f"{max_temp:.1f}°C", temp_color(max_temp), size=38)
             draw_progress_bar(canvas, Rect(rect.x + pad, rect.y + 88, inner_w, 14), min(100.0, max_temp), temp_color(max_temp), radius=4)
-            canvas.draw_text(rect.x + pad, rect.y + 112, f"均温 {avg_temp:.1f}°C · {len(cpu_temps)} 传感器", COLOR_MUTED, size=15)
+            canvas.draw_text(rect.x + pad, rect.y + 112, f"均温 {avg_temp:.1f}°C", COLOR_MUTED, size=15)
+            canvas.draw_text(rect.right - pad, rect.y + 112, f"{len(cpu_temps)} 个传感器", COLOR_MUTED, size=15, align="right")
             load = (data.get("cpu") or {}).get("load") or []
-            canvas.draw_text(rect.x + pad, rect.y + 152, f"LOAD {format_load(load)}", COLOR_TEXT, size=17)
+            canvas.draw_text(rect.x + pad, rect.y + 152, f"负载  {format_load(load)}", COLOR_TEXT, size=17)
             return
 
         assert gpu is not None
@@ -508,7 +620,7 @@ class MonitorUI:
         pct = float(disk.get("percent", 0.0))
         load = (data.get("cpu") or {}).get("load") or []
 
-        canvas.draw_text(rect.x + pad, rect.y + 10, "DISK & LOAD", COLOR_MUTED, size=15)
+        canvas.draw_text(rect.x + pad, rect.y + 10, "磁盘与负载", COLOR_MUTED, size=15)
         canvas.draw_text(rect.right - pad, rect.y + 10, truncate_text(mount, 10), COLOR_MUTED, size=15, align="right")
         canvas.draw_text(rect.x + pad, rect.y + 34, f"{format_storage_size(free)} 可用", COLOR_TEXT, size=26)
         canvas.draw_text(rect.right - pad, rect.y + 38, format_percent(pct, decimals=0), threshold_color(pct), size=24, align="right")
@@ -516,7 +628,7 @@ class MonitorUI:
         draw_progress_bar(canvas, Rect(rect.x + pad, rect.y + 80, inner_w, 16), pct, threshold_color(pct), radius=4)
         used_text = f"已用 {format_storage_size(used)} / {format_storage_size(total)}" if total > 0 else "磁盘数据待更新"
         canvas.draw_text(rect.x + pad, rect.y + 104, used_text, COLOR_MUTED, size=14)
-        canvas.draw_text(rect.x + pad, rect.y + 134, "LOAD  1 / 5 / 15m", COLOR_MUTED, size=13)
+        canvas.draw_text(rect.x + pad, rect.y + 134, "系统负载  1 / 5 / 15 分钟", COLOR_MUTED, size=13)
         canvas.draw_text(rect.x + pad, rect.y + 156, format_load(load), COLOR_TEXT, size=20)
 
     def _render_clock_view(self, canvas: DrawCanvas, snapshot: MonitorSnapshot, now: datetime) -> None:
@@ -532,8 +644,9 @@ class MonitorUI:
             if bat_text:
                 parts.append(bat_text)
         else:
-            parts.append("离线重连中" if snapshot.endpoint_url else "未配置主机")
-        canvas.draw_text(CLOCK_MAIN_CARD.cx, CLOCK_MAIN_CARD.y + 214, "  ·  ".join(parts), COLOR_MUTED, size=20, align="center")
+            parts.append("正在重连" if snapshot.endpoint_url else "未配置监控服务")
+        subline = fit_text_width(canvas, "   ".join(parts), size=20, max_width=CLOCK_MAIN_CARD.w - 32)
+        canvas.draw_text(CLOCK_MAIN_CARD.cx, CLOCK_MAIN_CARD.y + 214, subline, COLOR_MUTED, size=20, align="center")
 
         draw_card(canvas, CLOCK_METRICS_CARD, radius=10)
         pad_x, bar_x, bar_w, val_x = 18, CLOCK_METRICS_CARD.x + 86, 390, CLOCK_METRICS_CARD.right - 18
@@ -544,23 +657,23 @@ class MonitorUI:
             rx, tx = int(nic_info.get("speed_rx", 0)), int(nic_info.get("speed_tx", 0))
 
             y1 = CLOCK_METRICS_CARD.y + 12
-            canvas.draw_text(CLOCK_METRICS_CARD.x + pad_x, y1, "CPU", COLOR_MUTED, size=16)
+            canvas.draw_text(CLOCK_METRICS_CARD.x + pad_x, y1, "处理器", COLOR_MUTED, size=16)
             draw_progress_bar(canvas, Rect(bar_x, y1 + 3, bar_w, 12), cpu_pct, threshold_color(cpu_pct), radius=4)
             canvas.draw_text(val_x, y1, format_percent(cpu_pct, decimals=1), threshold_color(cpu_pct), size=16, align="right")
 
             y2 = CLOCK_METRICS_CARD.y + 44
-            canvas.draw_text(CLOCK_METRICS_CARD.x + pad_x, y2, "MEM", COLOR_MUTED, size=16)
+            canvas.draw_text(CLOCK_METRICS_CARD.x + pad_x, y2, "内存", COLOR_MUTED, size=16)
             draw_progress_bar(canvas, Rect(bar_x, y2 + 3, bar_w, 12), mem_pct, threshold_color(mem_pct), radius=4)
             canvas.draw_text(val_x, y2, format_percent(mem_pct, decimals=1), threshold_color(mem_pct), size=16, align="right")
 
             y3 = CLOCK_METRICS_CARD.y + 76
-            canvas.draw_text(CLOCK_METRICS_CARD.x + pad_x, y3, "NET", COLOR_MUTED, size=16)
+            canvas.draw_text(CLOCK_METRICS_CARD.x + pad_x, y3, "网络", COLOR_MUTED, size=16)
             canvas.draw_text(bar_x, y3, f"↑ {format_speed(tx)}", COLOR_CYAN, size=16)
             canvas.draw_text(bar_x + 196, y3, f"↓ {format_speed(rx)}", COLOR_GREEN, size=16)
             if snapshot.active_nic:
                 canvas.draw_text(val_x, y3, truncate_text(snapshot.active_nic, 10), COLOR_MUTED, size=14, align="right")
         else:
-            for idx, label in enumerate(("CPU", "MEM", "NET")):
+            for idx, label in enumerate(("处理器", "内存", "网络")):
                 row_y = CLOCK_METRICS_CARD.y + 12 + idx * 32
                 canvas.draw_text(CLOCK_METRICS_CARD.x + pad_x, row_y, label, COLOR_MUTED, size=16)
                 if idx < 2:
@@ -571,11 +684,11 @@ class MonitorUI:
         draw_card(canvas, OFFLINE_CARD_RECT, radius=10)
         cx = OFFLINE_CARD_RECT.cx
         if snapshot.status == "unconfigured":
-            badge_color, title, hint = COLOR_MUTED, "尚未配置采集端点", "请在电脑端重新部署或扫码配对"
+            badge_color, title, hint = COLOR_MUTED, "尚未配置监控服务", "请在电脑端安装到设备或扫码连接"
         elif snapshot.status == "connecting":
-            badge_color, title, hint = COLOR_AMBER, "正在连接桌面主机...", "请确认电脑端 PineaDeck 已启动"
+            badge_color, title, hint = COLOR_AMBER, "正在连接监控服务...", "请确认电脑端 PineaDeck 已启动"
         else:
-            badge_color, title, hint = COLOR_RED, "主机连接已断开", f"自动退避重连中（下次间隔 {int(round(snapshot.retry_in_s))}s）"
+            badge_color, title, hint = COLOR_RED, "监控服务已断开", f"正在重连（{int(round(snapshot.retry_in_s))}s 后重试）"
 
         canvas.draw_circle(cx, OFFLINE_CARD_RECT.y + 44, 10, badge_color, fill=True)
         canvas.draw_text(cx, OFFLINE_CARD_RECT.y + 74, title, COLOR_TEXT, size=28, align="center")
@@ -583,27 +696,36 @@ class MonitorUI:
 
         url_box = Rect(OFFLINE_CARD_RECT.x + 28, OFFLINE_CARD_RECT.y + 162, OFFLINE_CARD_RECT.w - 56, 56)
         canvas.draw_rect(url_box.x, url_box.y, url_box.w, url_box.h, COLOR_BG, fill=True, radius=8)
-        canvas.draw_rect(url_box.x, url_box.y, url_box.w, url_box.h, COLOR_BORDER, fill=False, thickness=1, radius=8)
-        url_label = truncate_text(snapshot.endpoint_url, 48) if snapshot.endpoint_url else "(未配置)"
+        url_label = (
+            fit_text_width(canvas, snapshot.endpoint_url, size=15, max_width=url_box.w - 24)
+            if snapshot.endpoint_url
+            else "未设置连接地址"
+        )
         canvas.draw_text(url_box.cx, url_box.y + 18, url_label, COLOR_CYAN if snapshot.endpoint_url else COLOR_MUTED, size=15, align="center")
 
         if snapshot.last_error:
-            canvas.draw_text(cx, OFFLINE_CARD_RECT.y + 234, truncate_text(snapshot.last_error, 44), COLOR_AMBER, size=16, align="center")
+            err_label = fit_text_width(canvas, snapshot.last_error, size=16, max_width=OFFLINE_CARD_RECT.w - 40)
+            canvas.draw_text(cx, OFFLINE_CARD_RECT.y + 234, err_label, COLOR_AMBER, size=16, align="center")
 
         canvas.draw_rect(OFFLINE_SCAN_BTN_RECT.x, OFFLINE_SCAN_BTN_RECT.y, OFFLINE_SCAN_BTN_RECT.w, OFFLINE_SCAN_BTN_RECT.h, COLOR_CYAN_BG, fill=True, radius=10)
         canvas.draw_rect(OFFLINE_SCAN_BTN_RECT.x, OFFLINE_SCAN_BTN_RECT.y, OFFLINE_SCAN_BTN_RECT.w, OFFLINE_SCAN_BTN_RECT.h, COLOR_CYAN, fill=False, thickness=1, radius=10)
-        canvas.draw_text(OFFLINE_SCAN_BTN_RECT.cx, OFFLINE_SCAN_BTN_RECT.y + 16, "扫码配对地址", COLOR_CYAN, size=20, align="center")
+        canvas.draw_text(OFFLINE_SCAN_BTN_RECT.cx, OFFLINE_SCAN_BTN_RECT.y + 16, "扫码设置连接地址", COLOR_CYAN, size=20, align="center")
 
     def _render_settings_overlay(self, canvas: DrawCanvas, snapshot: MonitorSnapshot) -> None:
         canvas.darken_overlay()
         draw_card(canvas, SETTINGS_MODAL_RECT, bg=COLOR_CARD_ELEVATED, border=COLOR_BORDER, radius=14)
         canvas.draw_text(SETTINGS_MODAL_RECT.cx, SETTINGS_MODAL_RECT.y + 20, "系统监控设置", COLOR_TEXT, size=22, align="center")
-        url_hint = truncate_text(snapshot.endpoint_url or "未配置采集地址", 36)
+        url_hint = fit_text_width(
+            canvas,
+            snapshot.endpoint_url or "未配置连接地址",
+            size=14,
+            max_width=SETTINGS_MODAL_RECT.w - 40,
+        )
         canvas.draw_text(SETTINGS_MODAL_RECT.cx, SETTINGS_MODAL_RECT.y + 54, url_hint, COLOR_MUTED, size=14, align="center")
 
         buttons = (
-            (BTN_SCAN_QR, "扫码修改采集地址", COLOR_CYAN_BG, COLOR_CYAN, COLOR_CYAN),
-            (BTN_EXIT_DESKTOP, "返回松果桌面", COLOR_DANGER_BG, COLOR_RED, COLOR_RED),
+            (BTN_SCAN_QR, "扫码修改连接地址", COLOR_CYAN_BG, COLOR_CYAN, COLOR_CYAN),
+            (BTN_EXIT_DESKTOP, "返回设备桌面", COLOR_DANGER_BG, COLOR_RED, COLOR_RED),
             (BTN_CLOSE_MENU, "关闭菜单", COLOR_CARD, COLOR_BORDER, COLOR_TEXT),
         )
         for rect, label, bg, border, fg in buttons:

@@ -1,36 +1,18 @@
-[build-system]
-requires = ["setuptools>=68.0"]
-build-backend = "setuptools.build_meta"
-
 [project]
-name = "pinea-deck"
+name = "pinea-deck-board"
 version = "0.2.0"
-description = "Native plugin platform and hardware workbench for PineCAM (MaixCAM2 / AX630C)."
+description = "Board-side Python SDK (pinea_board) and MaixApp plugin development/testing configuration for PineaDeck."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "fastapi>=0.115.0",
-    "uvicorn[standard]>=0.30.0",
-    "jinja2>=3.1.4",
     "pyyaml>=6.0.2",
-    "psutil>=6.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
-    "httpx>=0.27.0",
     "ruff>=0.6.0",
 ]
-
-[project.scripts]
-pinea-deck = "pinea_deck.cli:main"
-
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-pinea_deck = ["web/templates/*.html", "web/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -38,6 +20,11 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 120
 target-version = "py310"
+extend-exclude = [
+    "target",
+    "node_modules",
+    "apps/desktop/src-tauri/gen",
+]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "B"]

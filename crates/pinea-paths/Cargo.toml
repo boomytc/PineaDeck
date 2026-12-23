@@ -1,0 +1,18 @@
+[package]
+name = "pinea-paths"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PineaDeck 跨平台 OS 标准目录解析与初始化"
+
+[dependencies]
+directories.workspace = true
+pinea-protocol.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
