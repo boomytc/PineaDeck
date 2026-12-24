@@ -708,3 +708,140 @@ def test_board_long_chinese_error_fits_pixel_width_and_client_terminology(tmp_pa
     assert len(modal_url_items) == 1
     measured_modal_url_w, _ = modal_canvas.measure_text(modal_url_items[0]["text"], size=14)
     assert measured_modal_url_w <= SETTINGS_MODAL_RECT.w - 40
+
+
+def test_ui_never_enters_poller_with_client_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Thread
+
+    client = MonitorClient(tmp_path / "config.json")
+    entered = []
+
+    def probe() -> None:
+        thread = Thread(target=lambda: entered.append(client._get_candidates()), daemon=True)
+        thread.start()
+        thread.join(timeout=1)
+        assert not thread.is_alive()
+
+    monkeypatch.setattr(client._poller, "bump_version", probe)
+    client.toggle_view_mode()
+    monkeypatch.setattr(client, "_resolve_active_nic_locked", lambda _: ("a", ("a", "b")))
+    assert client.cycle_nic() == "b"
+    assert len(entered) == 2
+
+
+@pytest.mark.parametrize("failure", ["factory", "close"])
+def test_runner_always_releases_resources(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    import signal
+    from types import SimpleNamespace as NS
+
+    from pinea_board import app_runner as runner
+
+    events = []
+
+    def handle(name):
+        return NS(close=lambda: events.append(name))
+
+    monkeypatch.setitem(sys.modules, "maix", NS(
+        app=None, display=NS(Display=lambda: handle("display")),
+        touchscreen=NS(TouchScreen=lambda: handle("touch")), key=NS(Key=lambda _: handle("key")),
+    ))
+    monkeypatch.setattr(runner, "MaixCanvas", lambda *_: None)
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def sync():
+        if failure == "close":
+            assert signal.getsignal(signal.SIGTERM) != previous
+        events.append("sync")
+
+    monkeypatch.setattr(runner, "sync_filesystem", sync)
+
+    def fail():
+        raise RuntimeError(failure)
+
+    def factory(ctx):
+        ctx.key_factory(lambda *_: None)
+        if failure == "factory":
+            fail()
+        return NS(step=lambda: False, close=fail)
+
+    with pytest.raises(RuntimeError, match=failure):
+        runner.run_board_app(factory)
+    assert events == ["key", "touch", "display", "sync"]
+    assert signal.getsignal(signal.SIGTERM) == previous
+
+
+@pytest.mark.skipif(os.name != "posix", reason="板端部署脚本需要 POSIX 文件系统")
+@pytest.mark.parametrize("failure", [
+    "copy", "index", "switch", "protected", "protected_target", "wrong_id", "concurrent_write",
+    "running", "starts_during_index", "cleanup", "ok",
+])
+def test_board_deploy_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: str,
+) -> None:
+    import json
+    import runpy
+    import shutil
+
+    stage = tmp_path / ".stage"
+    target = tmp_path / "demo"
+    old = tmp_path / "old"
+    for app, name in [(stage, "demo"), (target, "demo"), (old, "old")]:
+        app.mkdir()
+        protected = (app == old and failure == "protected") or (app == target and failure == "protected_target")
+        author = "Sipeed" if protected else "user"
+        if app == stage and failure == "wrong_id":
+            name = "launcher"
+        (app / "app.yaml").write_text(f"id: {name}\nauthor: {author}")
+    (target / "data").mkdir()
+    (target / "data/value").write_text("saved")
+    (target / "old.py").touch()
+    index = tmp_path / "app.info"
+    index.write_text("original")
+    generator = "import sys, pathlib\n(pathlib.Path(sys.argv[1]) / 'app.info').write_text('[demo]')"
+    if failure == "concurrent_write":
+        generator += "\n(pathlib.Path(sys.argv[1]).parent / 'demo/data/value').write_text('newer value')"
+    proc = tmp_path / ".proc" / "12345678"
+    proc.mkdir(parents=True)
+    (proc / "cmdline").write_bytes(b"python3\0main.py\0")
+    if failure == "running":
+        (proc / "cwd").symlink_to(target)
+    if failure == "starts_during_index":
+        generator += "\n(pathlib.Path(sys.argv[1]).parent / '.proc/12345678/cwd').symlink_to(pathlib.Path(sys.argv[1]).parent / 'old')"
+    glob = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda p, pattern: glob(proc.parent if p == Path("/proc") else p, pattern))
+    (tmp_path / "gen_app_info.py").write_text("exit(1)" if failure == "index" else generator)
+    script = PRODUCT_ROOT / "crates/pinea-device/src/deploy.py"
+    monkeypatch.setattr(sys, "argv", [str(script), str(stage), "demo", json.dumps([str(old)]), '["sipeed"]', "", "[]"])
+    monkeypatch.setattr(os, "sync", lambda: None)
+
+    def fail(*args, **kwargs):
+        raise OSError("injected")
+
+    if failure == "copy":
+        monkeypatch.setattr(shutil, "copytree", fail)
+    if failure == "switch":
+        monkeypatch.setattr(Path, "replace", fail)
+    if failure == "cleanup":
+        rmtree = shutil.rmtree
+
+        def fail_backup_removal(path, *args, **kwargs):
+            if Path(path).name.startswith(".previous-"):
+                raise OSError("cleanup failure")
+            return rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "rmtree", fail_backup_removal)
+    if failure in ("ok", "cleanup"):
+        runpy.run_path(str(script))
+        assert index.read_text() == "[demo]"
+        assert not old.exists() and not (target / "old.py").exists()
+        if failure == "cleanup":
+            backup = next(tmp_path.glob(".previous-*"))
+            assert (backup / "demo/old.py").is_file()
+            assert str(backup) in capsys.readouterr().err
+    else:
+        import subprocess
+        with pytest.raises((OSError, ValueError, RuntimeError, subprocess.CalledProcessError)):
+            runpy.run_path(str(script))
+        assert index.read_text() == "original"
+        assert old.exists() and (target / "old.py").exists()
+    assert (target / "data/value").read_text() == ("newer value" if failure == "concurrent_write" else "saved")

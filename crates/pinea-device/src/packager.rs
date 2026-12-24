@@ -71,6 +71,7 @@ pub struct DeployOutcome {
     pub replaced_ids: Vec<String>,
     pub launched: bool,
     pub order_preserved: bool,
+    pub cleanup_warning: Option<String>,
 }
 
 /// 纯 Rust 将插件 `board/` 目录（及可选内联 `pinea_board/` SDK）打包为 `.tar.gz` 字节流。
@@ -174,6 +175,36 @@ pub fn build_deploy_remote_script(
     endpoint_url: Option<&str>,
     fallback_urls: &[String],
 ) -> DeviceResult<String> {
+    build_deploy_script(
+        &pinea_protocol::DeviceConfig {
+            apps_dir: apps_dir.to_owned(),
+            ..Default::default()
+        },
+        app_id,
+        replaces,
+        endpoint_url,
+        fallback_urls,
+    )
+    .map(|plan| plan.command)
+}
+
+struct DeploymentPlan {
+    command: String,
+    target: String,
+    replaces: Vec<String>,
+}
+
+fn build_deploy_script(
+    cfg: &pinea_protocol::DeviceConfig,
+    app_id: &str,
+    replaces: &[String],
+    endpoint_url: Option<&str>,
+    fallback_urls: &[String],
+) -> DeviceResult<DeploymentPlan> {
+    let apps_dir = cfg.apps_dir.trim_end_matches('/');
+    if !apps_dir.starts_with('/') {
+        return Err(DeviceError::InvalidArgument("无效的应用目录".into()));
+    }
     let clean_app_id = validate_app_id(app_id)?;
     let clean_endpoint = endpoint_url.unwrap_or("").trim();
     let clean_fallbacks: Vec<String> = fallback_urls
@@ -192,79 +223,44 @@ pub fn build_deploy_remote_script(
         }
     }
 
-    let replaces_cleanup = if clean_replaces.is_empty() {
-        String::new()
-    } else {
-        let quoted_list = clean_replaces
+    for id in std::iter::once(&clean_app_id).chain(&clean_replaces) {
+        if is_app_protected_for_removal(id, "", cfg) {
+            return Err(DeviceError::ProtectedApp {
+                app_id: id.clone(),
+                reason: "禁止部署覆盖或替换受保护应用".into(),
+            });
+        }
+    }
+    let paths: Vec<_> = clean_replaces
+        .iter()
+        .map(|id| format!("{apps_dir}/{id}"))
+        .collect();
+    let mut authors = cfg.preinstalled_authors.clone();
+    authors.extend(
+        pinea_protocol::IMMUTABLE_PROTECTED_AUTHOR_KEYWORDS
             .iter()
-            .map(|old| shell_quote(&format!("{}/{}", apps_dir.trim_end_matches('/'), old)))
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("rm -rf {quoted_list}; ")
-    };
-
-    let endpoint_py = concat!(
-        "import json, os, sys\n",
-        "p, url, fb_raw = sys.argv[1], sys.argv[2], sys.argv[3]\n",
-        "d = {}\n",
-        "if os.path.isfile(p):\n",
-        "  try:\n",
-        "    with open(p, \"r\", encoding=\"utf-8\") as f:\n",
-        "      loaded = json.load(f)\n",
-        "    if isinstance(loaded, dict): d = loaded\n",
-        "  except Exception: d = {}\n",
-        "d[\"endpoint_url\"] = url\n",
-        "fbs = [u for u in json.loads(fb_raw) if isinstance(u, str) and u.strip() and u.strip() != url]\n",
-        "if fbs: d[\"fallback_urls\"] = fbs\n",
-        "else: d.pop(\"fallback_urls\", None)\n",
-        "t = p + \".tmp\"\n",
-        "with open(t, \"w\", encoding=\"utf-8\") as f:\n",
-        "  json.dump(d, f, ensure_ascii=False, indent=2)\n",
-        "  f.flush()\n",
-        "  os.fsync(f.fileno())\n",
-        "os.replace(t, p)\n",
+            .map(|s| s.to_string()),
     );
-
-    Ok(format!(
-        concat!(
-            "set -eu; ",
-            "APPS_DIR={apps_dir}; ",
-            "APP_ID={app_id}; ",
-            "TARGET=\"$APPS_DIR/$APP_ID\"; ",
-            "STAGE=\"$APPS_DIR/.$APP_ID.staging.$$\"; ",
-            "BACKUP=\"$APPS_DIR/.$APP_ID.prev.$$\"; ",
-            "ENDPOINT_URL={endpoint_url}; ",
-            "FALLBACK_URLS={fallback_urls}; ",
-            "cleanup() {{ rm -rf \"$STAGE\"; }}; ",
-            "trap cleanup EXIT; ",
-            "mkdir -p \"$STAGE\"; ",
-            "tar -oxzf - -C \"$STAGE\"; ",
-            "if [ ! -f \"$STAGE/app.yaml\" ] || [ ! -f \"$STAGE/main.py\" ]; then echo \"解包校验失败: 缺少 app.yaml 或 main.py\" >&2; exit 3; fi; ",
-            "mkdir -p \"$STAGE/data\"; ",
-            "if [ -d \"$TARGET/data\" ]; then ",
-            "  cp -a \"$TARGET/data/.\" \"$STAGE/data/\" 2>/dev/null || cp -r \"$TARGET/data/.\" \"$STAGE/data/\" || true; ",
-            "fi; ",
-            "if [ -n \"$ENDPOINT_URL\" ]; then ",
-            "  python3 -c {endpoint_py} \"$STAGE/data/config.json\" \"$ENDPOINT_URL\" \"$FALLBACK_URLS\"; ",
-            "fi; ",
-            "rm -rf \"$BACKUP\"; ",
-            "if [ -e \"$TARGET\" ]; then mv \"$TARGET\" \"$BACKUP\"; fi; ",
-            "if ! mv \"$STAGE\" \"$TARGET\"; then ",
-            "  if [ -e \"$BACKUP\" ]; then mv \"$BACKUP\" \"$TARGET\"; fi; ",
-            "  exit 1; ",
-            "fi; ",
-            "rm -rf \"$BACKUP\"; ",
-            "{replaces_cleanup}",
-            "if [ -f \"$APPS_DIR/gen_app_info.py\" ]; then python3 \"$APPS_DIR/gen_app_info.py\"; fi; ",
-            "python3 -c 'import os; os.sync()' 2>/dev/null || sync"
-        ),
-        apps_dir = shell_quote(apps_dir.trim_end_matches('/')),
-        app_id = shell_quote(&clean_app_id),
-        endpoint_url = shell_quote(clean_endpoint),
-        fallback_urls = shell_quote(&fallbacks_json),
-        endpoint_py = shell_quote(endpoint_py),
-        replaces_cleanup = replaces_cleanup,
-    ))
+    let command = format!(
+        r#"set -eu
+STAGE=$(mktemp -d {root}/.deploy-XXXXXX)
+trap 'rm -rf "$STAGE"' EXIT
+tar -oxzf - -C "$STAGE"
+test -f "$STAGE/app.yaml" && test -f "$STAGE/main.py" || exit 3
+python3 -c {script} "$STAGE" {id} {paths} {authors} {url} {fallbacks}"#,
+        root = shell_quote(apps_dir),
+        script = shell_quote(include_str!("deploy.py")),
+        id = shell_quote(&clean_app_id),
+        paths = shell_quote(&serde_json::to_string(&paths)?),
+        authors = shell_quote(&serde_json::to_string(&authors)?),
+        url = shell_quote(clean_endpoint),
+        fallbacks = shell_quote(&fallbacks_json),
+    );
+    Ok(DeploymentPlan {
+        command,
+        target: clean_app_id,
+        replaces: clean_replaces,
+    })
 }
 
 /// 构造无重部署热更新已安装板端应用 `data/config.json` 主/备端点的远端命令。
@@ -289,8 +285,10 @@ pub fn build_sync_endpoints_script(
     let fb_json = serde_json::to_string(&clean_fallbacks)?;
 
     let sync_py = concat!(
-        "import json, os, sys\n",
+        "import fcntl, json, os, sys, tempfile\n",
         "app_dir, url, fb_raw = sys.argv[1], sys.argv[2], sys.argv[3]\n",
+        "lock = os.open(os.path.dirname(app_dir), os.O_RDONLY)\n",
+        "fcntl.flock(lock, fcntl.LOCK_EX)\n",
         "if not os.path.isdir(app_dir):\n",
         "  print('MISSING')\n",
         "  sys.exit(0)\n",
@@ -299,11 +297,9 @@ pub fn build_sync_endpoints_script(
         "p = os.path.join(data_dir, 'config.json')\n",
         "d = {}\n",
         "if os.path.isfile(p):\n",
-        "  try:\n",
-        "    with open(p, 'r', encoding='utf-8') as f:\n",
-        "      loaded = json.load(f)\n",
-        "    if isinstance(loaded, dict): d = loaded\n",
-        "  except Exception: d = {}\n",
+        "  with open(p, 'r', encoding='utf-8') as f:\n",
+        "    d = json.load(f)\n",
+        "  if not isinstance(d, dict): raise ValueError('应用配置应为 JSON 对象')\n",
         "fbs = [u for u in json.loads(fb_raw) if isinstance(u, str) and u.strip() and u.strip() != url]\n",
         "old_primary = str(d.get('endpoint_url') or '').strip()\n",
         "if old_primary and old_primary != url and old_primary not in fbs:\n",
@@ -311,12 +307,15 @@ pub fn build_sync_endpoints_script(
         "d['endpoint_url'] = url\n",
         "if fbs: d['fallback_urls'] = fbs[:2]\n",
         "else: d.pop('fallback_urls', None)\n",
-        "t = p + '.tmp'\n",
-        "with open(t, 'w', encoding='utf-8') as f:\n",
-        "  json.dump(d, f, ensure_ascii=False, indent=2)\n",
-        "  f.flush()\n",
-        "  os.fsync(f.fileno())\n",
-        "os.replace(t, p)\n",
+        "fd, t = tempfile.mkstemp(dir=data_dir, prefix='.endpoint-')\n",
+        "try:\n",
+        "  with os.fdopen(fd, 'w', encoding='utf-8') as f:\n",
+        "    json.dump(d, f, ensure_ascii=False, indent=2)\n",
+        "    f.flush()\n",
+        "    os.fsync(f.fileno())\n",
+        "  os.replace(t, p)\n",
+        "finally:\n",
+        "  if os.path.exists(t): os.unlink(t)\n",
         "try:\n",
         "  os.sync()\n",
         "except Exception:\n",
@@ -340,24 +339,17 @@ pub async fn deploy_board_archive(
     archive_bytes: Vec<u8>,
     options: DeployOptions,
 ) -> DeviceResult<DeployOutcome> {
-    let clean_app_id = validate_app_id(&options.app_id)?;
-    let cfg = apps_manager.ssh_client().device_config();
-
-    // 严禁借 `replaces` 误删任何预装或受保护系统应用。
-    let mut validated_replaces = Vec::new();
-    for old_id in &options.replaces {
-        let valid_old = validate_app_id(old_id)?;
-        if valid_old == clean_app_id {
-            continue;
-        }
-        if is_app_protected_for_removal(&valid_old, "", &cfg) {
-            return Err(DeviceError::ProtectedApp {
-                app_id: valid_old,
-                reason: "replaces 列表禁止包含受保护系统应用".to_string(),
-            });
-        }
-        validated_replaces.push(valid_old);
-    }
+    let DeploymentPlan {
+        command: remote_cmd,
+        target: clean_app_id,
+        replaces: validated_replaces,
+    } = build_deploy_script(
+        &apps_manager.ssh_client().device_config(),
+        &options.app_id,
+        &options.replaces,
+        options.endpoint_url.as_deref(),
+        &options.fallback_urls,
+    )?;
 
     let ssh = apps_manager.ssh_client();
     let active_host = match options.preferred_host.as_deref() {
@@ -368,23 +360,27 @@ pub async fn deploy_board_archive(
         }
     };
 
-    let remote_cmd = build_deploy_remote_script(
-        &cfg.apps_dir,
-        &clean_app_id,
-        &validated_replaces,
-        options.endpoint_url.as_deref(),
-        &options.fallback_urls,
-    )?;
+    let output = ssh
+        .exec(
+            &remote_cmd,
+            ExecOptions {
+                stdin: Some(archive_bytes),
+                timeout: Duration::from_secs(60),
+            },
+            Some(&active_host),
+        )
+        .await?;
 
-    ssh.exec(
-        &remote_cmd,
-        ExecOptions {
-            stdin: Some(archive_bytes),
-            timeout: Duration::from_secs(60),
-        },
-        Some(&active_host),
-    )
-    .await?;
+    let cleanup_warning = output
+        .stderr_lossy()
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("PINEA_COMMITTED_WARNING: ")
+                .map(str::to_owned)
+        });
+    if let Some(warning) = &cleanup_warning {
+        tracing::warn!(app_id = %clean_app_id, %warning, "应用已部署，收尾未完成");
+    }
 
     apps_manager.invalidate_cached_icons(std::slice::from_ref(&clean_app_id), false);
     if !validated_replaces.is_empty() {
@@ -417,6 +413,7 @@ pub async fn deploy_board_archive(
         replaced_ids: validated_replaces,
         launched,
         order_preserved,
+        cleanup_warning,
     })
 }
 

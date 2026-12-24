@@ -37,9 +37,11 @@ class SysMonitorBoardApp:
         touchscreen: Any,
         camera_factory: Callable[[int, int], Any] | None = None,
         maix_app: Any = None,
+        owns_hardware: bool = True,
         monotonic_fn: Callable[[], float] = time.monotonic,
         now_fn: Callable[[], datetime] = datetime.now,
     ) -> None:
+        self.owns_hardware = owns_hardware
         self.client = client
         self.ui = ui
         self.canvas = canvas
@@ -175,15 +177,16 @@ class SysMonitorBoardApp:
         return True
 
     def close(self) -> None:
-        self.client.stop()
-        self._qr_cam.close()
-        key_obj, self._key_obj = self._key_obj, None
-        ts_obj, self.touchscreen = self.touchscreen, None
-        disp_obj, self.display = self.display, None
-        close_quietly(key_obj, "key")
-        close_quietly(ts_obj, "touchscreen")
-        close_quietly(disp_obj, "display")
-        sync_filesystem()
+        try:
+            self.client.stop()
+        finally:
+            close_quietly(self._qr_cam, "camera")
+            if self.owns_hardware:
+                close_quietly(self._key_obj, "key")
+                close_quietly(self.touchscreen, "touchscreen")
+                close_quietly(self.display, "display")
+                sync_filesystem()
+            self._key_obj = self.touchscreen = self.display = None
 
 
 def _create_app(ctx: BoardAppContext) -> SysMonitorBoardApp:
@@ -194,6 +197,7 @@ def _create_app(ctx: BoardAppContext) -> SysMonitorBoardApp:
         display=ctx.display,
         touchscreen=ctx.touchscreen,
         maix_app=ctx.maix_app,
+        owns_hardware=False,
     )
     app.attach_key(ctx.key_factory)
     return app

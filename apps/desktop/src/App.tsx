@@ -861,8 +861,8 @@ export function App({ client: injectedClient }: AppProps) {
                     onRefresh={refreshPlugins}
                     onDeployBoard={async (pluginId) => {
                       try {
-                        await client.deployPluginBoard(pluginId);
-                        notify("info", `${resolvePluginDisplayName(pluginId)} 已安装到设备`);
+                        const result = await client.deployPluginBoard(pluginId);
+                        notify("info", result.message || `${resolvePluginDisplayName(pluginId)} 已安装到设备`);
                         await Promise.allSettled([refreshPlugins(), refreshApps()]);
                       } catch (err) {
                         handleActionError(err, "安装到设备失败");

@@ -16,7 +16,7 @@ help:
 check:
 	cargo clippy --workspace --all-targets -- -D warnings
 	pnpm run check
-	$(PYTHON) -m ruff check board_sdk plugins tests examples
+	$(PYTHON) -m ruff check board_sdk plugins tests examples crates/pinea-device/src/deploy.py
 	$(PYTHON) -m compileall -q board_sdk plugins tests examples
 
 test:

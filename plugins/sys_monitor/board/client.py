@@ -190,7 +190,8 @@ class MonitorClient:
         if mode not in VALID_VIEW_MODES:
             raise ValueError(f"不支持的视图模式: {view_mode!r}")
         with self._lock:
-            if self._config.view_mode != mode:
+            changed = self._config.view_mode != mode
+            if changed:
                 new_cfg = MonitorConfig(
                     endpoint_url=self._config.endpoint_url,
                     fallback_urls=self._config.fallback_urls,
@@ -199,7 +200,8 @@ class MonitorClient:
                 )
                 self._store.save(new_cfg.to_dict())
                 self._config = new_cfg
-                self._poller.bump_version()
+        if changed:
+            self._poller.bump_version()
         return mode
 
     def toggle_view_mode(self) -> str:
@@ -226,8 +228,8 @@ class MonitorClient:
             )
             self._store.save(new_cfg.to_dict())
             self._config = new_cfg
-            self._poller.bump_version()
-            return next_nic
+        self._poller.bump_version()
+        return next_nic
 
     def _resolve_active_nic_locked(self, data: dict[str, Any] | None) -> tuple[str, tuple[str, ...]]:
         if not data:

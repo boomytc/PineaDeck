@@ -667,6 +667,10 @@ async fn deploy_board_archive_replaces_preserves_order_and_blocks_protected_repl
         &["http://192.168.1.88:8895/api/plugins/sys_monitor/telemetry".to_string()],
     )
     .unwrap();
+    assert!(matches!(
+        build_deploy_remote_script("/maixapp/apps", "launcher", &[], None, &[]),
+        Err(DeviceError::ProtectedApp { .. })
+    ));
     assert!(script.contains("tar -oxzf - -C \"$STAGE\""));
     assert!(script.contains("$STAGE/app.yaml"));
     assert!(script.contains("$STAGE/main.py"));
@@ -693,7 +697,11 @@ async fn deploy_board_archive_replaces_preserves_order_and_blocks_protected_repl
             host: target.host.clone(),
             exit_code: 0,
             stdout: Vec::new(),
-            stderr: Vec::new(),
+            stderr: if cmd.contains("tar -oxzf") {
+                b"PINEA_COMMITTED_WARNING: backup remains\n".to_vec()
+            } else {
+                Vec::new()
+            },
         })
     });
 
@@ -743,6 +751,7 @@ async fn deploy_board_archive_replaces_preserves_order_and_blocks_protected_repl
 
     assert_eq!(outcome.active_host, "10.79.64.1");
     assert_eq!(outcome.replaced_ids, vec!["old_monitor"]);
+    assert_eq!(outcome.cleanup_warning.as_deref(), Some("backup remains"));
     assert!(outcome.order_preserved);
     assert!(outcome.launched);
 

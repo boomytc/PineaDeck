@@ -957,11 +957,16 @@ impl DaemonRuntime {
             self.plugin_host.update_installed_board_apps(installed);
         }
 
-        let msg = format!(
+        let mut msg = format!(
             "插件 {} 已原子部署到板端 {}（app_id={}）",
             meta.plugin_name, outcome.active_host, outcome.app_id
         );
-        self.log_hub.info("plugin", &msg);
+        if let Some(warning) = outcome.cleanup_warning {
+            msg.push_str(&format!("。{warning}"));
+            self.log_hub.warn("plugin", &msg);
+        } else {
+            self.log_hub.info("plugin", &msg);
+        }
         Ok(msg)
     }
 

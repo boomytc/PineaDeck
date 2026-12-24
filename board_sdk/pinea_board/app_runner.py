@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import logging
 import signal
@@ -44,36 +45,33 @@ def run_board_app(
 
     from maix import app as maix_app, display, key, touchscreen  # type: ignore[import-not-found]
 
-    disp = display.Display()
-    ts = touchscreen.TouchScreen()
-    canvas = MaixCanvas(width, height)
-    ctx = BoardAppContext(
-        display=disp,
-        touchscreen=ts,
-        canvas=canvas,
-        maix_app=maix_app,
-        key_factory=key.Key,
-    )
-    app = factory(ctx)
+    # 远程切换应用时，SIGINT 后仍可能再收到 SIGTERM。刷盘完成后才恢复旧处理器。
+    with ExitStack() as signals, ExitStack() as cleanup:
+        cleanup.callback(sync_filesystem)
 
-    def _handle_signal(_signum: int, _frame: Any) -> None:
-        app.exit_requested = True
+        def own(obj: Any, label: str) -> Any:
+            cleanup.callback(close_quietly, obj, label)
+            return obj
 
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    prev_sigint = signal.getsignal(signal.SIGINT)
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
+        ctx = BoardAppContext(
+            display=own(display.Display(), "display"),
+            touchscreen=own(touchscreen.TouchScreen(), "touchscreen"),
+            canvas=MaixCanvas(width, height),
+            maix_app=maix_app,
+            key_factory=lambda callback: own(key.Key(callback), "key"),
+        )
+        app = factory(ctx)
 
-    try:
+        def request_exit(_signum: int, _frame: Any) -> None:
+            app.exit_requested = True
+
+        if hasattr(app, "close"):
+            cleanup.callback(app.close)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signals.callback(signal.signal, sig, signal.signal(sig, request_exit))
         if hasattr(app, "start"):
             app.start()
         while app.step():
             sleep_s = float(app.loop_sleep_s()) if hasattr(app, "loop_sleep_s") else 0.03
             time.sleep(max(0.005, sleep_s))
         return 0
-    finally:
-        if hasattr(app, "close"):
-            app.close()
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        signal.signal(signal.SIGINT, prev_sigint)
-        sync_filesystem()
