@@ -108,6 +108,7 @@ pub struct PluginHostConfig {
 
 #[derive(Debug, Clone)]
 struct PluginSlot {
+    external_entry: Option<(usize, ExternalPluginEntry)>,
     id: String,
     name: String,
     version: String,
@@ -126,6 +127,17 @@ struct PluginSlot {
 }
 
 impl PluginSlot {
+    fn same_service_as(&self, other: &Self) -> bool {
+        let (Some(current), Some(next)) = (&self.manifest, &other.manifest) else {
+            return false;
+        };
+        self.source == other.source
+            && self.root_dir == other.root_dir
+            && self.external_entry.as_ref().map(|(_, entry)| entry)
+                == other.external_entry.as_ref().map(|(_, entry)| entry)
+            && current.service == next.service
+    }
+
     fn ui_bundle_url(&self) -> Option<String> {
         let layout = self.ui_layout.as_ref()?;
         Some(format!(
@@ -222,6 +234,8 @@ pub struct PluginHost {
     external_entries: RwLock<Vec<ExternalPluginEntry>>,
     installed_board_apps: RwLock<HashSet<String>>,
     reload_counter: AtomicU64,
+    lifecycle: Mutex<()>,
+    settings_updates: Mutex<()>,
     event_tx: broadcast::Sender<DaemonEvent>,
     log_sink: Arc<dyn PluginLogSink>,
     builtin_controller: Arc<dyn BuiltinServiceController>,
@@ -244,6 +258,8 @@ impl PluginHost {
             external_entries: RwLock::new(Vec::new()),
             installed_board_apps: RwLock::new(HashSet::new()),
             reload_counter: AtomicU64::new(1),
+            lifecycle: Mutex::new(()),
+            settings_updates: Mutex::new(()),
             event_tx,
             log_sink,
             builtin_controller,
@@ -254,6 +270,14 @@ impl PluginHost {
     /// 扫描内置与外部插件并更新插件注册表（单插件损坏绝不崩溃宿主）。
     pub async fn reload_all(
         self: &Arc<Self>,
+        external_entries: Vec<ExternalPluginEntry>,
+    ) -> Vec<PluginConsoleView> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.reload_locked(external_entries).await
+    }
+
+    async fn reload_locked(
+        &self,
         external_entries: Vec<ExternalPluginEntry>,
     ) -> Vec<PluginConsoleView> {
         if let Ok(mut ext_guard) = self.external_entries.write() {
@@ -271,17 +295,8 @@ impl PluginHost {
             .map(|g| g.clone())
             .unwrap_or_default();
 
-        let existing_states: HashMap<String, (PluginLifecycleState, PluginHealth, Option<String>)> =
-            self.slots
-                .read()
-                .map(|map| {
-                    map.iter()
-                        .map(|(k, v)| (k.clone(), (v.lifecycle_state, v.health, v.last_error.clone())))
-                        .collect()
-                })
-                .unwrap_or_default();
-
         let mut next_map = BTreeMap::new();
+        let mut entries = external_entries.into_iter().enumerate();
         for item in discovered {
             match item {
                 DiscoveredPlugin::Valid(valid) => {
@@ -292,31 +307,23 @@ impl PluginHost {
                         .as_ref()
                         .is_some_and(|b| installed_apps.contains(&b.app_id));
 
-                    let (lifecycle_state, health, last_error) =
-                        if let Some(prev) = existing_states.get(&id) {
-                            if prev.0 == PluginLifecycleState::Running
-                                || prev.0 == PluginLifecycleState::Degraded
-                            {
-                                prev.clone()
-                            } else {
-                                (PluginLifecycleState::Stopped, PluginHealth::Unknown, None)
-                            }
-                        } else {
-                            (PluginLifecycleState::Stopped, PluginHealth::Unknown, None)
-                        };
-
                     let slot = PluginSlot {
                         id: id.clone(),
                         name: valid.manifest.name.clone(),
                         version: valid.manifest.version.clone(),
                         author: valid.manifest.author.clone(),
                         description: valid.manifest.description.clone(),
+                        external_entry: if valid.source == PluginSource::External {
+                            entries.next()
+                        } else {
+                            None
+                        },
                         source: valid.source,
                         enabled: true,
-                        lifecycle_state,
-                        health,
+                        lifecycle_state: PluginLifecycleState::Stopped,
+                        health: PluginHealth::Unknown,
                         board_installed,
-                        last_error,
+                        last_error: None,
                         manifest: Some(valid.manifest),
                         root_dir: Some(valid.root_dir),
                         ui_layout: valid.ui_layout,
@@ -337,6 +344,11 @@ impl PluginHost {
                         version: "0.0.0".to_string(),
                         author: String::new(),
                         description: String::new(),
+                        external_entry: if broken.source == PluginSource::External {
+                            entries.next()
+                        } else {
+                            None
+                        },
                         source: broken.source,
                         enabled: false,
                         lifecycle_state: PluginLifecycleState::Error,
@@ -353,13 +365,27 @@ impl PluginHost {
             }
         }
 
-        // 停止已被移除的外部进程插件
-        let active_ids: HashSet<String> = next_map.keys().cloned().collect();
+        // 同一个 ID 可能在移除重名插件后由不同目录接管。
+        let retained: HashSet<String> = self
+            .slots
+            .read()
+            .map(|slots| {
+                next_map
+                    .iter()
+                    .filter_map(|(id, next)| {
+                        slots
+                            .get(id)
+                            .filter(|old| old.same_service_as(next))
+                            .map(|_| id.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let removed_handles: Vec<(String, ManagedProcessHandle)> = {
             let mut proc_guard = self.processes.lock().await;
             let to_remove: Vec<String> = proc_guard
                 .keys()
-                .filter(|id| !active_ids.contains(*id))
+                .filter(|id| !retained.contains(*id))
                 .cloned()
                 .collect();
             to_remove
@@ -372,26 +398,35 @@ impl PluginHost {
                 LogLevel::Info,
                 "plugin",
                 Some(&removed_id),
-                "插件已从配置中移除，正在停止其托管进程".to_string(),
+                "插件已移除或服务定义已变化，正在停止原托管进程".to_string(),
             );
             handle.stop().await;
         }
 
-        let views: Vec<PluginConsoleView> = next_map
-            .values()
-            .map(PluginSlot::to_console_view)
-            .collect();
-        let runtime_events: Vec<PluginRuntimeInfo> = next_map
-            .values()
-            .map(PluginSlot::to_runtime_info)
-            .collect();
+        // 进程退出回调可能在等待旧进程回收期间到达，交换注册表时再读取最新状态。
+        let views: Vec<_> = {
+            let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            for id in retained {
+                let (Some(old), Some(next)) = (slots.get(&id), next_map.get_mut(&id)) else {
+                    continue;
+                };
+                if matches!(
+                    old.lifecycle_state,
+                    PluginLifecycleState::Running | PluginLifecycleState::Degraded
+                ) {
+                    next.lifecycle_state = old.lifecycle_state;
+                    next.health = old.health;
+                    next.last_error = old.last_error.clone();
+                }
+            }
+            *slots = next_map;
+            slots.values().map(PluginSlot::to_console_view).collect()
+        };
 
-        if let Ok(mut guard) = self.slots.write() {
-            *guard = next_map;
-        }
-
-        for info in runtime_events {
-            let _ = self.event_tx.send(DaemonEvent::PluginStateChanged(info));
+        for view in &views {
+            let _ = self
+                .event_tx
+                .send(DaemonEvent::PluginStateChanged(view.runtime.clone()));
         }
 
         views
@@ -402,17 +437,19 @@ impl PluginHost {
         self: &Arc<Self>,
         plugin_id: &str,
     ) -> PluginHostResult<PluginConsoleView> {
+        let _lifecycle = self.lifecycle.lock().await;
         let external = self
             .external_entries
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        self.reload_all(external).await;
+        self.reload_locked(external).await;
         self.get_plugin_view(plugin_id)
     }
 
     /// 自动启动所有内置服务与声明了 `auto_start = true` 的外部进程插件。
     pub async fn start_auto_start_plugins(self: &Arc<Self>) {
+        let _lifecycle = self.lifecycle.lock().await;
         let candidates: Vec<(String, bool)> = self
             .slots
             .read()
@@ -436,7 +473,7 @@ impl PluginHost {
             .unwrap_or_default();
 
         for (plugin_id, _) in candidates {
-            if let Err(err) = self.start_plugin(&plugin_id).await {
+            if let Err(err) = self.start_plugin_locked(&plugin_id).await {
                 self.log_sink.emit(
                     LogLevel::Error,
                     "plugin",
@@ -445,6 +482,11 @@ impl PluginHost {
                 );
             }
         }
+    }
+
+    /// 使用发现时的原始条目定位损坏、重名或失去目录的插件。
+    pub fn external_entry(&self, id: &str) -> Option<(usize, ExternalPluginEntry)> {
+        self.slots.read().ok()?.get(id)?.external_entry.clone()
     }
 
     /// 列出全部插件的控制台完整视图。
@@ -549,6 +591,14 @@ impl PluginHost {
 
     /// 启动指定插件服务（支持内置服务与外部进程托管服务）。
     pub async fn start_plugin(
+        self: &Arc<Self>,
+        plugin_id: &str,
+    ) -> PluginHostResult<PluginConsoleView> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.start_plugin_locked(plugin_id).await
+    }
+
+    async fn start_plugin_locked(
         self: &Arc<Self>,
         plugin_id: &str,
     ) -> PluginHostResult<PluginConsoleView> {
@@ -696,6 +746,14 @@ impl PluginHost {
         self: &Arc<Self>,
         plugin_id: &str,
     ) -> PluginHostResult<PluginConsoleView> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop_plugin_locked(plugin_id).await
+    }
+
+    async fn stop_plugin_locked(
+        self: &Arc<Self>,
+        plugin_id: &str,
+    ) -> PluginHostResult<PluginConsoleView> {
         let service = {
             let guard = self.slots.read().map_err(|_| {
                 PluginHostError::InvalidOperation("插件注册表锁已损坏".to_string())
@@ -759,12 +817,14 @@ impl PluginHost {
         self: &Arc<Self>,
         plugin_id: &str,
     ) -> PluginHostResult<PluginConsoleView> {
-        let _ = self.stop_plugin(plugin_id).await?;
-        self.start_plugin(plugin_id).await
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop_plugin_locked(plugin_id).await?;
+        self.start_plugin_locked(plugin_id).await
     }
 
     /// 优雅停止全部托管中的插件进程（供 Daemon 停机回收）。
     pub async fn stop_all(self: &Arc<Self>) {
+        let _lifecycle = self.lifecycle.lock().await;
         let handles: Vec<(String, ManagedProcessHandle)> = {
             let mut procs = self.processes.lock().await;
             procs.drain().collect()
@@ -817,6 +877,7 @@ impl PluginHost {
     /// 校验并原子保存插件配置，同时通知内置服务控制器热更新。
     pub async fn save_settings(&self, plugin_id: &str, patch: &Value) -> PluginHostResult<Value> {
         let schema = self.settings_schema_for(plugin_id)?;
+        let _update = self.settings_updates.lock().await;
         let saved = save_plugin_settings(&self.config.data_dir, plugin_id, &schema, patch)?;
         self.builtin_controller
             .on_settings_changed(plugin_id, &saved)

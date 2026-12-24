@@ -185,7 +185,9 @@ where
 
         health_cancel.cancel();
         if let Some(task) = health_task {
-            let _ = timeout(Duration::from_secs(1), task).await;
+            // 停止返回前保证旧探活任务不再发布同 ID 插件的状态。
+            task.abort();
+            let _ = task.await;
         }
 
         match trigger {

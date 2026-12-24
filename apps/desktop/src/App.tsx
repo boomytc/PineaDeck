@@ -186,6 +186,7 @@ export function App({ client: injectedClient }: AppProps) {
 
   const eventListenersRef = useRef<Set<(event: DaemonEvent) => void>>(new Set());
   const themeListenersRef = useRef<Set<(nextTheme: ThemeMode) => void>>(new Set());
+  const pluginListRequest = useRef(0);
   const knownPluginIdsRef = useRef<Set<string>>(new Set());
   const appsRef = useRef<readonly BoardAppInfo[]>(apps);
   const pluginsRef = useRef<readonly PluginConsoleItem[]>(plugins);
@@ -403,9 +404,10 @@ export function App({ client: injectedClient }: AppProps) {
   }, [client]);
 
   const refreshPlugins = useCallback(async () => {
+    const request = ++pluginListRequest.current;
     try {
       const next = await client.listPlugins();
-      setPlugins(next);
+      if (request === pluginListRequest.current) setPlugins(next);
     } catch {
       // 本地服务未就绪时静默等待事件恢复
     }
@@ -482,8 +484,9 @@ export function App({ client: injectedClient }: AppProps) {
     void bootstrap();
     return () => {
       active = false;
+      ++pluginListRequest.current;
     };
-  }, [client, refreshPlugins, refreshApps]);
+  }, [client, notify, refreshPlugins, refreshApps]);
 
   // 订阅本地服务实时事件流（严格等待 syncDaemonBaseUrl 完成后建连）
   useEffect(() => {
@@ -899,9 +902,8 @@ export function App({ client: injectedClient }: AppProps) {
                     }}
                     onReloadPluginUi={async (plugin) => {
                       try {
-                        const refreshed = await client
-                          .reloadPlugin(plugin.id)
-                          .catch(() => plugin);
+                        const refreshed = await client.reloadPlugin(plugin.id);
+                        if (!knownPluginIdsRef.current.has(plugin.id)) return;
                         await registry.reloadPlugin(refreshed);
                         notify("info", `已刷新 ${plugin.name} 界面`);
                       } catch (err) {
@@ -926,8 +928,8 @@ export function App({ client: injectedClient }: AppProps) {
                     }}
                     onAddExternalPlugin={async (entry: ExternalPluginEntry) => {
                       try {
-                        const next = await client.addExternalPlugin(entry);
-                        setPlugins(next);
+                        await client.addExternalPlugin(entry);
+                        await refreshPlugins();
                         notify("info", "已添加插件");
                       } catch (err) {
                         handleActionError(err, "添加插件失败");

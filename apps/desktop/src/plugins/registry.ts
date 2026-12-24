@@ -218,6 +218,8 @@ export class PluginUiRegistry {
   private readonly loaded = new Map<string, LoadedPluginRecord>();
   private readonly externalPanels = new Map<string, RegisteredExternalPanel>();
   private readonly errors = new Map<string, string>();
+  private syncGeneration = 0;
+  private readonly pending = new Map<string, number>();
   private readonly reloadCounters = new Map<string, number>();
   private readonly listeners = new Set<(snapshot: PluginRegistrySnapshot) => void>();
 
@@ -259,11 +261,30 @@ export class PluginUiRegistry {
 
   /** 根据后端最新 `PluginRuntimeInfo[]` 同步加载/清理各插件前端切面（单插件错误完全隔离）。 */
   async syncPlugins(plugins: readonly PluginRuntimeInfo[]): Promise<PluginRegistrySnapshot> {
-    const activeIds = new Set<string>();
+    const generation = ++this.syncGeneration;
+    const active = new Map(plugins.map((info) => [info.id, info]));
+    this.pending.clear();
+    for (const id of this.errors.keys()) {
+      if (!active.get(id)?.enabled) this.errors.delete(id);
+    }
+
+    // 先撤销旧资源，避免无关模块的 import 或 setup 卡住卸载。
+    let removed = false;
+    for (const id of this.loaded.keys()) {
+      const info = active.get(id);
+      if (!info?.enabled || !info.ui_bundle_url) {
+        this.unloadPluginInternal(id);
+        removed = true;
+      }
+    }
+    for (const id of this.externalPanels.keys()) {
+      if (!active.has(id)) {
+        this.externalPanels.delete(id);
+        removed = true;
+      }
+    }
 
     for (const info of plugins) {
-      activeIds.add(info.id);
-
       // 处理外部回环 Web 面板声明
       if (info.enabled && info.external_web_url) {
         try {
@@ -274,17 +295,17 @@ export class PluginUiRegistry {
             url: safeWebUrl,
           });
         } catch (err) {
-          this.externalPanels.delete(info.id);
+          if (this.externalPanels.delete(info.id)) removed = true;
           this.errors.set(info.id, err instanceof Error ? err.message : String(err));
         }
-      } else {
-        this.externalPanels.delete(info.id);
+      } else if (this.externalPanels.delete(info.id)) {
+        removed = true;
       }
+    }
+    if (removed) this.emit(this.getSnapshot());
 
-      if (!info.enabled || !info.ui_bundle_url) {
-        this.unloadPluginInternal(info.id);
-        continue;
-      }
+    for (const info of plugins) {
+      if (!info.enabled || !info.ui_bundle_url) continue;
 
       const existing = this.loaded.get(info.id);
       let expectedResolvedUrl: string | null = null;
@@ -302,19 +323,7 @@ export class PluginUiRegistry {
       }
 
       await this.loadSinglePlugin(info, false);
-    }
-
-    // 卸载已被移除的插件
-    for (const id of Array.from(this.loaded.keys())) {
-      if (!activeIds.has(id)) {
-        this.unloadPluginInternal(id);
-        this.errors.delete(id);
-      }
-    }
-    for (const id of Array.from(this.externalPanels.keys())) {
-      if (!activeIds.has(id)) {
-        this.externalPanels.delete(id);
-      }
+      if (generation !== this.syncGeneration) return this.getSnapshot();
     }
 
     const snap = this.getSnapshot();
@@ -324,6 +333,7 @@ export class PluginUiRegistry {
 
   /** 热重载指定插件的动态 ESM 前端模块（递增 `?v=` 破除浏览器模块缓存）。 */
   async reloadPlugin(info: PluginRuntimeInfo): Promise<PluginRegistrySnapshot> {
+    this.pending.delete(info.id);
     if (!info.enabled || !info.ui_bundle_url) {
       this.unloadPluginInternal(info.id);
       const snap = this.getSnapshot();
@@ -338,6 +348,8 @@ export class PluginUiRegistry {
 
   /** 清理全部已加载插件的 `setup` 回调与状态。 */
   disposeAll(): void {
+    ++this.syncGeneration;
+    this.pending.clear();
     for (const id of Array.from(this.loaded.keys())) {
       this.unloadPluginInternal(id);
     }
@@ -366,14 +378,21 @@ export class PluginUiRegistry {
 
     const nextToken = (this.reloadCounters.get(info.id) ?? 0) + 1;
     this.reloadCounters.set(info.id, nextToken);
+    this.pending.set(info.id, nextToken);
+    const current = () => this.pending.get(info.id) === nextToken;
 
     try {
       const effectiveUrl = this.resolveEffectiveBundleUrl(rawUrl);
       const versionedUrl = appendReloadToken(effectiveUrl, nextToken);
       const imported = await this.moduleLoader(versionedUrl);
+      if (!current()) return;
       const ctx = this.createContext(info.id);
       const normalized = await resolveModuleContributions(imported, ctx);
 
+      if (!current()) {
+        normalized.cleanup?.();
+        return;
+      }
       const pluginName = normalized.name ?? info.name;
       const pages: RegisteredPluginPage[] = normalized.pages.map((page) => ({
         ...page,
@@ -396,8 +415,11 @@ export class PluginUiRegistry {
       });
       this.errors.delete(info.id);
     } catch (err) {
+      if (!current()) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.errors.set(info.id, `加载插件界面失败：${msg}`);
+    } finally {
+      if (current()) this.pending.delete(info.id);
     }
   }
 

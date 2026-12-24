@@ -73,6 +73,8 @@ pub fn save_plugin_settings(
         PluginHostError::InvalidSettings("插件配置必须为 JSON 对象".to_string())
     })?;
 
+    let path = plugin_settings_path(data_dir, plugin_id)?;
+    let _lock = lock_settings_file(&path)?;
     let mut current = match load_plugin_settings(data_dir, plugin_id, schema)? {
         Value::Object(map) => map,
         _ => Map::new(),
@@ -84,7 +86,6 @@ pub fn save_plugin_settings(
 
     validate_settings_against_schema(&current, schema)?;
 
-    let path = plugin_settings_path(data_dir, plugin_id)?;
     let normalized = Value::Object(current);
     let bytes = serde_json::to_vec_pretty(&normalized)?;
     atomic_write_bytes(&path, &bytes)?;
@@ -217,6 +218,27 @@ fn fallback_default_for_type(field_type: SettingFieldType) -> Value {
     }
 }
 
+/// 锁定稳定的旁路文件，跨进程覆盖读取、合并与原子替换的整个周期。
+pub fn lock_settings_file(path: &Path) -> PluginHostResult<fs::File> {
+    let lock = path.with_extension("lock");
+    let io = |source| PluginHostError::Io {
+        path: lock.clone(),
+        source,
+    };
+    if let Some(parent) = lock.parent() {
+        fs::create_dir_all(parent).map_err(io)?;
+    }
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+        .map_err(io)?;
+    file.lock().map_err(io)?;
+    Ok(file)
+}
+
 /// 原子写盘工具（同目录临时文件 + flush + sync_all + rename）。
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> PluginHostResult<()> {
     if let Some(parent) = path.parent() {
@@ -226,37 +248,27 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> PluginHostResult<()> {
         })?;
     }
 
-    let tmp_name = format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("settings"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-
-    {
-        let mut file = fs::File::create(&tmp_path).map_err(|source| PluginHostError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        file.write_all(bytes).map_err(|source| PluginHostError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        file.sync_all().map_err(|source| PluginHostError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    }
-
-    fs::rename(&tmp_path, path).map_err(|source| {
-        let _ = fs::remove_file(&tmp_path);
-        PluginHostError::Io {
-            path: path.to_path_buf(),
-            source,
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{name}.{}.{id}.tmp", std::process::id()));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(PluginHostError::Io { path: tmp, source }),
         }
-    })?;
-
-    Ok(())
+    };
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    result
+        .and_then(|_| fs::rename(&tmp, path))
+        .map_err(|source| {
+            let _ = fs::remove_file(&tmp);
+            PluginHostError::Io {
+                path: path.to_owned(),
+                source,
+            }
+        })
 }

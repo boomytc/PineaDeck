@@ -241,3 +241,53 @@ describe("PluginUiRegistry 安全校验、动态加载、热重载与错误隔�
     registry.disposeAll();
   });
 });
+
+it("移除插件后迟到的加载和 setup 不会重新注册，并释放已创建资源", async () => {
+  for (const delaySetup of [false, true]) {
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    const cleanup = vi.fn();
+    const setup = vi.fn(async () => { await gate; return cleanup; });
+    const registry = new PluginUiRegistry({
+      createContext: makeContext,
+      moduleLoader: async () => {
+        if (!delaySetup) await gate;
+        return { default: { id: "slow", name: "Slow", setup, pages: [] } };
+      },
+    });
+    const loading = registry.syncPlugins([makePluginInfo("slow"), makePluginInfo("later")]);
+    await Promise.resolve();
+    await registry.syncPlugins([]);
+    resume();
+    await loading;
+    expect(registry.getSnapshot().loadedIds).toEqual([]);
+    expect(setup).toHaveBeenCalledTimes(delaySetup ? 1 : 0);
+    expect(cleanup).toHaveBeenCalledTimes(delaySetup ? 1 : 0);
+  }
+});
+
+it("其他插件加载阻塞时立即卸载已移除或被禁用的插件和面板", async () => {
+  let resume!: () => void;
+  const gate = new Promise<void>((resolve) => { resume = resolve; });
+  const cleanup = vi.fn();
+  const registry = new PluginUiRegistry({
+    createContext: makeContext,
+    moduleLoader: async (url) => {
+      if (url.includes("/slow/")) await gate;
+      return { default: { id: "demo", setup: () => cleanup, pages: [] } };
+    },
+  });
+  const panel = { external_web_url: "http://127.0.0.1:9100/" };
+  await registry.syncPlugins([makePluginInfo("removed", panel), makePluginInfo("disabled", panel)]);
+  const changed = vi.fn();
+  registry.subscribe(changed);
+  const pending = registry.syncPlugins([
+    makePluginInfo("slow"),
+    makePluginInfo("disabled", { ...panel, enabled: false }),
+  ]);
+  expect(cleanup).toHaveBeenCalledTimes(2);
+  expect(changed).toHaveBeenCalledWith(expect.objectContaining({ loadedIds: [], externalPanels: [] }));
+  resume();
+  await pending;
+  registry.disposeAll();
+});

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
@@ -766,6 +766,32 @@ describe("v2 URL 状态、三大核心视图与主壳集成回归测试", () => 
     });
     expect(replaceSpy).toHaveBeenCalled();
     replaceSpy.mockRestore();
+  });
+
+  it("插件列表刷新乱序时忽略已经移除的旧记录", async () => {
+    writeRouteToUrl({ kind: "builtin", id: "plugins" });
+    const external = SAMPLE_PLUGINS[1]!;
+    let resolveOld!: (plugins: PluginConsoleItem[]) => void;
+    const delayed = new Promise<PluginConsoleItem[]>((resolve) => { resolveOld = resolve; });
+    const listPlugins = vi.fn<PineaClient["listPlugins"]>()
+      .mockResolvedValueOnce([external])
+      .mockReturnValueOnce(delayed)
+      .mockResolvedValueOnce([]);
+    let emit!: Parameters<PineaClient["subscribeEvents"]>[0];
+    const client = createStubClient({
+      listPlugins,
+      subscribeEvents: (listener) => { emit = listener; return () => {}; },
+    });
+    render(<App client={client} />);
+    expect(await screen.findByText(external.name)).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "刷新列表" }));
+    await act(async () => {
+      emit({ type: "plugin_state_changed", payload: SAMPLE_PLUGINS[0]! });
+    });
+    expect(await screen.findByText("暂无插件")).toBeDefined();
+    await act(async () => { resolveOld([external]); });
+    expect(screen.queryByText(external.name)).toBeNull();
+    expect(screen.getByText("暂无插件")).toBeDefined();
   });
 
   it("App 主壳：未连接应用页自动隐藏重复伴随栏、顶栏接入 ⌘K 命令面板、清空日志支持 5 秒撤销恢复", async () => {

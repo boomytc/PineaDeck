@@ -56,6 +56,12 @@ fn helper_child_process() {
             eprintln!("HELPER_CRASH_STDERR");
             std::process::exit(42);
         }
+        "lock_cwd" => {
+            let lock = fs::File::create("running.lock").unwrap();
+            lock.lock().unwrap();
+            fs::write("ready", b"ready").unwrap();
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+        }
         _ => {
             println!("HELPER_STDOUT_READY");
             eprintln!("HELPER_STDERR_READY");
@@ -559,4 +565,110 @@ ui:
         host.resolve_ui_asset("ui_plug", "escape.js"),
         Err(PluginHostError::PathTraversal(_))
     ));
+}
+
+#[test]
+fn concurrent_settings_patches_are_merged() {
+    use pinea_plugin_host::settings::{load_plugin_settings, save_plugin_settings};
+    let tmp = tempfile::tempdir().unwrap();
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let path = tmp.path();
+            let gate = &barrier;
+            scope.spawn(move || {
+                gate.wait();
+                let patch = serde_json::json!({format!("field_{i}"): i});
+                save_plugin_settings(path, "demo", &[], &patch).unwrap();
+            });
+        }
+    });
+    let saved = load_plugin_settings(tmp.path(), "demo", &[]).unwrap();
+    assert_eq!(saved.as_object().unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn replacing_a_duplicate_id_stops_the_previous_process_before_reuse() {
+    let tmp = TempDir::new().unwrap();
+    let exe = serde_json::to_string(&std::env::current_exe().unwrap()).unwrap();
+    let entry = |name: &str| {
+        let dir = tmp.path().join(name);
+        write_file(
+            &dir.join("plugin.yaml"),
+            &format!(
+                r#"id: shared
+name: {name}
+version: "1.0.0"
+service:
+  type: external_process
+  command: [{exe}, "--exact", "helper_child_process", "--ignored", "--nocapture"]
+  env:
+    PINEA_HELPER_MODE: lock_cwd
+"#
+            ),
+        );
+        ExternalPluginEntry {
+            path: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        }
+    };
+    let first = entry("first");
+    let second = entry("second");
+    async fn wait_for_lock(dir: &Path) -> fs::File {
+        timeout(Duration::from_secs(5), async {
+            while !dir.join("ready").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("子进程未启动");
+        let probe = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(dir.join("running.lock"))
+            .unwrap();
+        assert!(probe.try_lock().is_err());
+        probe
+    }
+    let host = PluginHost::new(
+        PluginHostConfig {
+            builtin_plugins_dir: None,
+            data_dir: tmp.path().join("data"),
+        },
+        broadcast::channel(64).0,
+        Arc::new(RecordingLogSink::default()),
+        Arc::new(NoopBuiltinServiceController),
+        CancellationToken::new(),
+    );
+    let missing = ExternalPluginEntry {
+        path: tmp.path().join("missing").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    host.reload_all(vec![missing, first.clone(), second.clone()])
+        .await;
+    host.start_plugin("shared").await.unwrap();
+
+    let first_lock = wait_for_lock(&tmp.path().join("first")).await;
+    // 仅列表索引变化时保留现有进程。
+    host.reload_all(vec![first, second.clone()]).await;
+    assert_eq!(
+        host.get_plugin_view("shared")
+            .unwrap()
+            .runtime
+            .lifecycle_state,
+        PluginLifecycleState::Running
+    );
+
+    assert!(first_lock.try_lock().is_err());
+    // 即使服务声明完全相同，不同根目录仍属于不同进程。
+    host.reload_all(vec![second]).await;
+    let replaced = host.get_plugin_view("shared").unwrap().runtime;
+    assert_eq!(replaced.name, "second");
+    assert_eq!(replaced.lifecycle_state, PluginLifecycleState::Stopped);
+    assert_eq!(replaced.health, PluginHealth::Unknown);
+    first_lock.try_lock().expect("旧进程仍持有资源");
+    host.start_plugin("shared").await.unwrap();
+    let second_lock = wait_for_lock(&tmp.path().join("second")).await;
+    host.stop_all().await;
+    second_lock.try_lock().expect("新进程未停止");
 }
