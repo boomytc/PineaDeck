@@ -20,6 +20,13 @@ describe("PineaClient 双传输层（HTTP 回环与 Tauri invoke）", () => {
     expect(client.baseUrl).toBe("");
   });
 
+  it("Tauri Vite 开发窗口在回退端口下仍使用同源代理", async () => {
+    vi.stubGlobal("window", { location: { origin: "http://127.0.0.1:1420" } });
+    const client = new PineaClient({ invokeImpl: async <T,>() => "http://127.0.0.1:18895" as T });
+    expect(await client.syncDaemonBaseUrl()).toBe("");
+    expect(client.getMirrorStreamUrl(1)).toBe("/api/board/mirror/stream?v=1");
+  });
+
   it("HTTP 模式向回环地址发送规范请求且 savePluginSettings 直接发送设置 JSON", async () => {
     const calls: Array<{ url: string; method: string; body?: string }> = [];
     const fetchMock: typeof fetch = async (input, init) => {

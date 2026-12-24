@@ -35,6 +35,11 @@ pub struct EmbeddedDaemonHost {
     shutdown_started: AtomicBool,
 }
 
+#[cfg(all(debug_assertions, not(feature = "custom-protocol")))]
+fn dev_port_file() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/pinea-vite-port")
+}
+
 impl EmbeddedDaemonHost {
     /// 使用跨平台标准 `AppPaths` 启动内嵌守护进程。
     pub async fn start_default() -> Result<Arc<Self>, String> {
@@ -126,6 +131,15 @@ impl EmbeddedDaemonHost {
             );
         }
 
+        #[cfg(all(debug_assertions, not(feature = "custom-protocol")))]
+        if let Err(err) = pinea_plugin_host::settings::atomic_write_bytes(
+            &dev_port_file(),
+            bound_port.to_string().as_bytes(),
+        ) {
+            runtime.shutdown().await;
+            return Err(format!("同步开发代理端口失败: {err}"));
+        }
+
         let rt_for_server = Arc::clone(&runtime);
         let rt_for_log = Arc::clone(&runtime);
         let server_handle = tokio::spawn(async move {
@@ -193,6 +207,10 @@ impl EmbeddedDaemonHost {
         }
 
         self.runtime.shutdown().await;
+        #[cfg(all(debug_assertions, not(feature = "custom-protocol")))]
+        if fs::read_to_string(dev_port_file()).ok() == Some(self.bound_port.to_string()) {
+            let _ = fs::remove_file(dev_port_file());
+        }
 
         if let Some(dir) = &self.fallback_state_dir {
             let _ = fs::remove_dir_all(dir);

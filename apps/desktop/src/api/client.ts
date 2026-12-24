@@ -151,6 +151,9 @@ export class PineaClient {
     try {
       const resolved = await this.invokeImpl<string>("get_daemon_base_url");
       if (typeof resolved === "string" && resolved.trim()) {
+        if (typeof window !== "undefined" && window.location.origin === "http://127.0.0.1:1420") {
+          return this.setBaseUrl("");
+        }
         return this.setBaseUrl(resolved);
       }
     } catch {
