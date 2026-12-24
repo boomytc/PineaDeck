@@ -160,10 +160,26 @@ export function App({ client: injectedClient }: AppProps) {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
   const [deckOrderDirty, setDeckOrderDirty] = useState<boolean>(false);
 
+  // 托盘空闲回收只关闭未编辑的页面，不持久化表单内容。
+  useEffect(() => {
+    let edited = false;
+    const markEdited = () => { edited = true; };
+    const protectDraft = (event: BeforeUnloadEvent) => {
+      if (document.hidden && (edited || deckOrderDirty)) {
+        event.preventDefault();
+        event.returnValue = true;
+      }
+    };
+    document.addEventListener("input", markEdited, true);
+    window.addEventListener("beforeunload", protectDraft);
+    return () => {
+      document.removeEventListener("input", markEdited, true);
+      window.removeEventListener("beforeunload", protectDraft);
+    };
+  }, [deckOrderDirty, route]);
+
   const [bootstrapping, setBootstrapping] = useState<boolean>(true);
   const [appsLoading, setAppsLoading] = useState<boolean>(false);
-  const [daemonBaseUrl, setDaemonBaseUrl] = useState<string>(() => client.baseUrl);
-  const [baseUrlReady, setBaseUrlReady] = useState<boolean>(false);
   const [theme, setTheme] = useState<ThemeMode>("system");
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
     resolveThemeMode("system"),
@@ -437,24 +453,13 @@ export function App({ client: injectedClient }: AppProps) {
 
   // 独立副作用同步插件前端切面，避免在 React setState updater 中触发异步加载
   useEffect(() => {
-    if (!baseUrlReady) {
-      return;
-    }
     void registry.syncPlugins(plugins);
-  }, [baseUrlReady, daemonBaseUrl, plugins, registry]);
+  }, [plugins, registry]);
 
-  // 启动初始拉取（在 Tauri 环境下优先同步同进程本地服务真实回环端口，再建立 WS 与首轮请求）
   useEffect(() => {
     let active = true;
     const bootstrap = async (): Promise<void> => {
       try {
-        const resolvedBase = await client.syncDaemonBaseUrl();
-        if (!active) {
-          return;
-        }
-        setDaemonBaseUrl(resolvedBase);
-        setBaseUrlReady(true);
-
         const [statusRes, cfgRes, pathsRes, credRes, mirrorRes, logsRes] =
           await Promise.allSettled([
             client.getDaemonStatus(),
@@ -512,11 +517,8 @@ export function App({ client: injectedClient }: AppProps) {
     };
   }, [client, notify, refreshPlugins, refreshApps]);
 
-  // 订阅本地服务实时事件流（严格等待 syncDaemonBaseUrl 完成后建连）
+  // 订阅本地服务实时事件流
   useEffect(() => {
-    if (!baseUrlReady) {
-      return;
-    }
     return client.subscribeEvents((event) => {
       for (const listener of eventListenersRef.current) {
         try {
@@ -562,7 +564,7 @@ export function App({ client: injectedClient }: AppProps) {
           break;
       }
     });
-  }, [baseUrlReady, clearApps, client, daemonBaseUrl, refreshApps, refreshPlugins]);
+  }, [clearApps, client, refreshApps, refreshPlugins]);
 
   const boardConnected = daemonStatus?.board.state === "connected";
   const boardConnecting = daemonStatus?.board.state === "connecting";

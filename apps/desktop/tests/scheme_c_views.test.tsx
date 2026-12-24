@@ -97,7 +97,6 @@ function createStubClient(overrides?: Partial<PineaClient>): PineaClient {
   return {
     baseUrl: "http://127.0.0.1:8895",
     transport: "http",
-    syncDaemonBaseUrl: vi.fn(async () => "http://127.0.0.1:8895"),
     getDaemonStatus: vi.fn(async () => ({
       state: "running",
       version: "0.2.0",

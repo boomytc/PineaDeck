@@ -199,8 +199,6 @@ export interface PluginUiRegistryOptions {
   currentOrigin?: string;
   /**
    * 可选守护进程回环基础地址解析器（如 `() => "http://127.0.0.1:8895"`）。
-   * 在 Tauri 生产 WebView 环境下将相对路径 `/api/plugins/...` 自动解析为本机回环绝对地址，
-   * 避免动态 ESM `import()` 错误请求静态打包源。
    */
   resolveBaseUrl?: () => string;
 }

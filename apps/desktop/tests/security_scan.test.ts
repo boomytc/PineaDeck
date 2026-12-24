@@ -30,6 +30,8 @@ describe("前端静态安全扫描（零危险注入与零外部 CDN）", () => 
 
   const targetFiles = [
     path.join(repoRoot, "apps/desktop/index.html"),
+    ...collectFiles(path.join(repoRoot, "apps/desktop/electron"), new Set([".ts"])),
+    ...collectFiles(path.join(repoRoot, "packages/plugin-sdk/src"), new Set([".ts"])),
     ...collectFiles(path.join(repoRoot, "apps/desktop/src"), new Set([".ts", ".tsx", ".css"])),
     ...collectFiles(path.join(repoRoot, "plugins/sys_monitor/ui/src"), new Set([".ts", ".css"])),
   ];

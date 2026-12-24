@@ -31,7 +31,7 @@ pub struct LogEntry {
     pub message: String,
 }
 
-/// 守护进程对外统一推送事件枚举（Tauri Event / WebSocket / SSE 复用同一契约）。
+/// 守护进程对外统一推送事件枚举（桌面托盘 / WebSocket 复用同一契约）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum DaemonEvent {

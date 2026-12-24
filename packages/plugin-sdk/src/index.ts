@@ -8,6 +8,7 @@ export type {
   PluginRpcClientOptions,
   PluginRpcErrorCode,
   RpcRequestOptions,
+  PluginInvokeFn,
   TauriInvokeFn,
 } from "./rpc.js";
 export { PINEA_TOKENS } from "./tokens.js";

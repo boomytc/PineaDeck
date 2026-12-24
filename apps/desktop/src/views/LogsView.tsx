@@ -20,7 +20,7 @@ export interface LogsViewProps {
   daemonStatus: DaemonStatusSnapshot | null;
   paths: AppPaths | null;
   plugins: readonly PluginConsoleItem[];
-  transport: "tauri" | "http";
+  transport: "http";
   loading?: boolean;
   onFetchDiagnostics: () => Promise<DiagnosticsBundle>;
   onClearLogs: () => void;

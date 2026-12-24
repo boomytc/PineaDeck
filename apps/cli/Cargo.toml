@@ -14,6 +14,8 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+axum.workspace = true
+tempfile.workspace = true
 clap = { workspace = true }
 pinea-daemon = { workspace = true }
 pinea-paths = { workspace = true }
@@ -26,4 +28,4 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
+pinea-plugin-host.workspace = true

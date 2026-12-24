@@ -172,40 +172,21 @@ pub struct DaemonOptions {
 }
 
 impl DaemonOptions {
-    /// 使用指定 `AppPaths` 创建默认生产选项（自动探测仓库/资源根目录）。
     pub fn from_paths(paths: AppPaths) -> Self {
         Self::from_paths_with_resource_dir(paths, None)
     }
 
-    /// 使用指定 `AppPaths` 与可选打包资源目录（如 Tauri `resource_dir()`）创建默认生产选项。
-    ///
-    /// 开发期优先使用仓库根目录的 `plugins/` 与 `board_sdk/pinea_board/`，
-    /// 打包分发后若未找到仓库根目录，则自动回落至 `resource_dir`。
-    pub fn from_paths_with_resource_dir(
-        paths: AppPaths,
-        resource_dir: Option<PathBuf>,
-    ) -> Self {
-        let project_root = detect_project_root();
+    /// 显式传入的分发目录优先，避免在启动目录中意外发现其他插件。
+    pub fn from_paths_with_resource_dir(paths: AppPaths, resource_dir: Option<PathBuf>) -> Self {
+        let project_root = resource_dir.or_else(detect_project_root);
         let builtin_plugins_dir = project_root
             .as_ref()
             .map(|root| root.join("plugins"))
-            .filter(|dir| dir.is_dir())
-            .or_else(|| {
-                resource_dir
-                    .as_ref()
-                    .map(|res| res.join("plugins"))
-                    .filter(|dir| dir.is_dir())
-            });
+            .filter(|dir| dir.is_dir());
         let sdk_package_dir = project_root
             .as_ref()
-            .map(|root| root.join("board_sdk").join("pinea_board"))
-            .filter(|dir| dir.is_dir())
-            .or_else(|| {
-                resource_dir
-                    .as_ref()
-                    .map(|res| res.join("board_sdk").join("pinea_board"))
-                    .filter(|dir| dir.is_dir())
-            });
+            .map(|root| root.join("board_sdk/pinea_board"))
+            .filter(|dir| dir.is_dir());
 
         Self {
             paths,
@@ -300,6 +281,7 @@ pub struct DaemonRuntime {
     ssh: SshClient,
     apps: Arc<BoardAppsManager>,
     mirror: Arc<MirrorSessionManager>,
+    shutdown_lock: Mutex<()>,
     pinned_mirror_sub: Mutex<Option<MirrorSubscription>>,
     board_summary: RwLock<BoardConnectionSummary>,
     plugin_host: Arc<PluginHost>,
@@ -397,6 +379,7 @@ impl DaemonRuntime {
             ssh,
             apps,
             mirror,
+            shutdown_lock: Mutex::new(()),
             pinned_mirror_sub: Mutex::new(None),
             board_summary: RwLock::new(BoardConnectionSummary::default()),
             plugin_host,
@@ -456,6 +439,7 @@ impl DaemonRuntime {
 
     /// 触发优雅停机：取消根令牌、释放投屏与插件子进程、移除 `daemon.json` 并置为 `Stopped`。
     pub async fn shutdown(self: &Arc<Self>) {
+        let _guard = self.shutdown_lock.lock().await;
         if self.state() == DaemonState::Stopped {
             return;
         }
@@ -636,9 +620,14 @@ impl DaemonRuntime {
 
     pub async fn update_config(self: &Arc<Self>, patch: ConfigPatch) -> DaemonResult<PineaConfig> {
         let _update = self.config_updates.lock().await;
-        let previous = self.config().external_plugins;
+        let previous = self.config();
         let next = self.edit_config(|_| Ok(patch))?;
-        if previous != next.external_plugins {
+        if previous.tray != next.tray {
+            let _ = self
+                .event_tx
+                .send(DaemonEvent::DaemonStateChanged(self.status_snapshot()));
+        }
+        if previous.external_plugins != next.external_plugins {
             self.plugin_host
                 .reload_all(next.external_plugins.clone())
                 .await;

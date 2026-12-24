@@ -79,6 +79,13 @@
   background: var(--surface);
 }
 
+.brand-mark {
+  width: 20px;
+  height: 20px;
+  background: currentColor;
+  mask: url("../../icons/mark.svg") center / contain no-repeat;
+}
+
 .brand-name {
   font-size: 14px;
   font-weight: 600;

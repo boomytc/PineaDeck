@@ -1,11 +1,14 @@
 const DEFAULT_TIMEOUT_MS = 10_000;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
-/** Tauri 原生 invoke 桥接函数签名。 */
-export type TauriInvokeFn = <T = unknown>(
+/** 插件可调用的受限宿主命令。 */
+export type PluginInvokeFn = <T = unknown>(
   command: string,
   args?: Record<string, unknown>,
 ) => Promise<T>;
+
+/** @deprecated 请改用 PluginInvokeFn。 */
+export type TauriInvokeFn = PluginInvokeFn;
 
 /** RPC 错误分类编码。 */
 export type PluginRpcErrorCode =
@@ -41,8 +44,8 @@ export interface PluginRpcClientOptions {
   baseUrl?: string;
   /** 可选自定义 `fetch` 实现（用于测试注入或受控封装）。 */
   fetchImpl?: typeof fetch;
-  /** 可选 Tauri 原生 `invoke` 桥接函数。 */
-  invokeImpl?: TauriInvokeFn;
+  /** 可选的受限命令兼容接口。 */
+  invokeImpl?: PluginInvokeFn;
   /** 默认单次请求超时（毫秒，默认 10000）。 */
   defaultTimeoutMs?: number;
 }
@@ -147,12 +150,12 @@ function assertSafeLoopbackUrl(parsed: URL): void {
   }
 }
 
-/** 面向 PineaDeck 本地守护进程与 Tauri 壳的安全 RPC 客户端。 */
+/** 面向 PineaDeck 本地守护进程的安全 RPC 客户端。 */
 export class PluginRpcClient {
   readonly pluginId: string;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
-  private readonly invokeImpl?: TauriInvokeFn;
+  private readonly invokeImpl?: PluginInvokeFn;
   private readonly defaultTimeoutMs: number;
 
   constructor(options: PluginRpcClientOptions) {
@@ -207,7 +210,7 @@ export class PluginRpcClient {
     return this.requestJson<T>("DELETE", path, undefined, options);
   }
 
-  /** 调用宿主暴露的 Tauri 原生命令。 */
+  /** 调用宿主暴露的受限兼容命令。 */
   async invoke<T>(
     command: string,
     args?: Record<string, unknown>,
@@ -219,7 +222,7 @@ export class PluginRpcClient {
     if (!this.invokeImpl) {
       throw new PluginRpcError(
         "INVOKE_UNAVAILABLE",
-        `当前上下文未注册 Tauri invoke 桥接，无法调用命令: ${trimmed}`,
+        `当前上下文未注册 invoke 兼容接口，无法调用命令: ${trimmed}`,
       );
     }
     return this.invokeImpl<T>(trimmed, args);

@@ -1,16 +1,5 @@
 //! 严格本机回环安全校验中间件（抵御局域网越权、跨源 CSRF 与 DNS 重绑定攻击）。
 //!
-//! 原生兼容本机回环与 Tauri v2 生产 WebView：
-//! 1. 客户端 TCP 连接 IP 必须为回环地址（`127.0.0.1`、`::1` 或 `::ffff:127.x.x.x`），绝不信任 `X-Forwarded-For`；
-//! 2. `Host` 请求头必须为合法回环主机（`localhost` / `127.0.0.1` / `[::1]`）；
-//! 3. `Origin` 请求头若存在，必须为同端口回环 `http(s)` 源或 Tauri v2 专属可信源
-//!    （`tauri://localhost`、`http://tauri.localhost`、`https://tauri.localhost`）；
-//!    WebSocket 握手强制要求携带上述合法 `Origin`；
-//! 4. `Sec-Fetch-Site` 严禁为 `cross-site` 或 `same-site`（仅当已校验来源为 Tauri 专属可信源时，
-//!    允许其跨协议访问本机回环 API/ESM/投屏资源）；
-//! 5. 对已通过校验的回环/Tauri `Origin` 精确回显 `Access-Control-Allow-Origin` 与 `Vary: Origin`，
-//!    并处理 `OPTIONS` 预检请求（严禁使用 `*` 通配符）。
-
 use std::net::{IpAddr, SocketAddr};
 
 use axum::body::Body;
@@ -18,13 +7,6 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-
-/// Tauri v2 生产 WebView 跨平台专属可信页面源白名单（严禁扩展为通配符）。
-const TRUSTED_TAURI_ORIGINS: [&str; 3] = [
-    "tauri://localhost",
-    "http://tauri.localhost",
-    "https://tauri.localhost",
-];
 
 /// 回环安全中间件配置状态。
 #[derive(Debug, Clone, Copy)]
@@ -116,37 +98,11 @@ pub fn extract_host_header_port(host_header: Option<&str>) -> Option<u16> {
     parse_host_header(host_header?).and_then(|(_, port)| port)
 }
 
-/// 判断 `Origin` 是否严格匹配 Tauri v2 生产 WebView 专属可信源。
-pub fn is_trusted_tauri_origin(origin: &str) -> bool {
-    let trimmed = origin.trim();
-    TRUSTED_TAURI_ORIGINS
-        .iter()
-        .any(|allowed| trimmed.eq_ignore_ascii_case(allowed))
-}
-
-/// 判断 `Referer` 是否来自 Tauri v2 生产 WebView 专属可信源（用于 GET 媒体/图标无 Origin 子资源）。
-fn is_trusted_tauri_referer(referer: Option<&str>) -> bool {
-    let Some(raw) = referer.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let lower = raw.to_ascii_lowercase();
-    TRUSTED_TAURI_ORIGINS.iter().any(|allowed| {
-        lower == *allowed
-            || lower
-                .strip_prefix(allowed)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
-}
-
-/// 校验 `Origin` 请求头是否为合法的同端口本机回环 `http(s)` 源或 Tauri v2 可信源。
+/// 仅接受同端口 HTTP(S) 回环源。
 pub fn is_loopback_origin(origin: Option<&str>, expected_port: Option<u16>) -> bool {
     let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-
-    if is_trusted_tauri_origin(raw) {
-        return true;
-    }
 
     let (scheme, rest) = if let Some(after) = raw.strip_prefix("http://") {
         ("http", after)
@@ -185,60 +141,18 @@ pub fn is_loopback_origin(origin: Option<&str>, expected_port: Option<u16>) -> b
     true
 }
 
-/// 判断请求路径是否为只读媒体/图像 GET 子资源（应用图标、投屏 MJPEG 流与单帧快照）。
-fn is_loopback_media_get_path(path: &str) -> bool {
-    if path == "/api/board/mirror/stream" || path == "/api/board/mirror/snapshot" {
-        return true;
-    }
-    if let Some(rest) = path.strip_prefix("/api/board/apps/") {
-        if let Some(app_id) = rest.strip_suffix("/icon") {
-            return !app_id.is_empty() && !app_id.contains('/');
-        }
-    }
-    false
-}
-
-/// 判断 `Referer` 是否来自可信源（Tauri 专属源或同端口本机回环源）。
-fn is_trusted_referer(referer: Option<&str>, expected_port: u16) -> bool {
-    let Some(raw) = referer.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    if is_trusted_tauri_referer(Some(raw)) {
-        return true;
-    }
-    let Some(scheme_end) = raw.find("://") else {
-        return false;
-    };
-    let after_scheme = &raw[scheme_end + 3..];
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let origin_part = &raw[..scheme_end + 3 + authority_end];
-    is_loopback_origin(Some(origin_part), Some(expected_port))
-}
-
-/// 校验完整回环管控请求安全条件（客户端 IP + Host + Sec-Fetch-Site + 同端口/Tauri Origin）。
+/// 校验完整回环管控请求安全条件（客户端 IP + Host + Sec-Fetch-Site + 同端口 Origin）。
 pub fn validate_loopback_request(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     is_websocket_upgrade: bool,
     fallback_port: u16,
 ) -> Result<(), String> {
-    validate_loopback_request_with_method(
-        peer_ip,
-        &Method::GET,
-        "/",
-        headers,
-        is_websocket_upgrade,
-        fallback_port,
-    )
-    .map(|_| ())
+    checked_origin(peer_ip, headers, is_websocket_upgrade, fallback_port).map(|_| ())
 }
 
-fn validate_loopback_request_with_method(
+fn checked_origin(
     peer_ip: Option<IpAddr>,
-    method: &Method,
-    path: &str,
     headers: &HeaderMap,
     is_websocket_upgrade: bool,
     fallback_port: u16,
@@ -250,9 +164,7 @@ fn validate_loopback_request_with_method(
         return Err(format!("禁止非本机地址调用管控接口: {ip}"));
     }
 
-    let host_header = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok());
+    let host_header = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     if !is_loopback_host_header(host_header) {
         return Err("非法 Host 请求头，仅允许本机回环域名或 IP".to_string());
     }
@@ -263,46 +175,23 @@ fn validate_loopback_request_with_method(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let referer = headers
-        .get(header::REFERER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let from_tauri_origin = origin.is_some_and(is_trusted_tauri_origin);
-    let from_tauri_get_referer =
-        origin.is_none() && *method == Method::GET && is_trusted_tauri_referer(referer);
-    let has_untrusted_referer = referer.is_some() && !is_trusted_referer(referer, expected_port);
-    let sec_fetch_dest = headers
-        .get("sec-fetch-dest")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_ascii_lowercase());
-    // Windows Tauri v2 (`https://tauri.localhost`) 加载本机 `http://127.0.0.1` 的 `<img>`
-    // 图标与 MJPEG 流时，HTTPS -> HTTP 降级会剥离 Referer，但仍携带 `Sec-Fetch-Dest: image`；
-    // 仅对只读媒体 GET 路径且无非可信 Origin/Referer 的图像请求放行，其余管控/写操作维持严拦。
-    let allowed_loopback_media_img = !is_websocket_upgrade
-        && *method == Method::GET
-        && is_loopback_media_get_path(path)
-        && origin.is_none()
-        && !has_untrusted_referer
-        && sec_fetch_dest.as_deref() == Some("image");
-
-    if let Some(sfs) = headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_ascii_lowercase())
-    {
-        if (sfs == "cross-site" || sfs == "same-site")
-            && !from_tauri_origin
-            && !from_tauri_get_referer
-            && !allowed_loopback_media_img
+    if let Some(site) = headers.get("sec-fetch-site") {
+        match site
+            .to_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
         {
-            return Err(format!("拒绝跨源请求（Sec-Fetch-Site: {sfs}）"));
+            "same-origin" | "none" => {}
+            _ => return Err("拒绝跨源请求（Sec-Fetch-Site）".into()),
         }
+    }
+    if headers.contains_key(header::ORIGIN) && origin.is_none() {
+        return Err("无效的 Origin 请求头".into());
     }
 
     if is_websocket_upgrade && origin.is_none() {
-        return Err("WebSocket 握手必须携带合法的本机回环或 Tauri Origin 头".to_string());
+        return Err("WebSocket 握手必须携带合法的本机回环 Origin 头".to_string());
     }
 
     if !is_loopback_origin(origin, Some(expected_port)) {
@@ -338,7 +227,7 @@ fn build_cors_preflight_response(allowed_origin: &str) -> Response {
     response
 }
 
-/// Axum 回环管控安全中间件（含受控同端口回环与 Tauri 可信源 CORS / OPTIONS 预检支持）。
+/// Axum 回环管控安全中间件（含受控同端口回环 CORS / OPTIONS 预检支持）。
 pub async fn require_loopback_middleware(
     State(guard_cfg): State<LoopbackGuardConfig>,
     req: Request<Body>,
@@ -355,14 +244,8 @@ pub async fn require_loopback_middleware(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
-    let allowed_origin = match validate_loopback_request_with_method(
-        peer_ip,
-        req.method(),
-        req.uri().path(),
-        req.headers(),
-        is_ws,
-        guard_cfg.server_port,
-    ) {
+    let allowed_origin = match checked_origin(peer_ip, req.headers(), is_ws, guard_cfg.server_port)
+    {
         Ok(origin) => origin,
         Err(detail) => return (StatusCode::FORBIDDEN, detail).into_response(),
     };
@@ -383,7 +266,7 @@ pub async fn require_loopback_middleware(
 
 /// 公开只读遥测端点的受控 CORS 中间件：
 /// - 放行板端通过 USB/LAN 访问（无 Origin 头）；
-/// - 仅当客户端为本机回环且 `Host` + `Origin` 为合法同端口回环源或 Tauri 可信源时回显 `Access-Control-Allow-Origin`；
+/// - 仅当客户端为本机回环且 `Host` + `Origin` 为合法同端口回环源时回显 `Access-Control-Allow-Origin`；
 /// - 绝不对任意第三方外域返回 CORS 授权头，绝不使用 `*` 通配符。
 pub async fn public_loopback_cors_middleware(
     State(guard_cfg): State<LoopbackGuardConfig>,
@@ -395,27 +278,9 @@ pub async fn public_loopback_cors_middleware(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0.ip());
 
-    let host_header = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let allowed_origin = if let Some(origin_str) = origin {
-        let expected_port = extract_host_header_port(host_header).unwrap_or(guard_cfg.server_port);
-        if peer_ip.is_some_and(is_loopback_ip)
-            && is_loopback_host_header(host_header)
-            && is_loopback_origin(Some(origin_str), Some(expected_port))
-        {
-            Some(origin_str.to_string())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let allowed_origin = checked_origin(peer_ip, req.headers(), false, guard_cfg.server_port)
+        .ok()
+        .flatten();
 
     if *req.method() == Method::OPTIONS {
         return match allowed_origin.as_deref() {

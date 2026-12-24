@@ -175,11 +175,11 @@ describe("PluginUiRegistry 安全校验、动态加载、热重载与错误隔�
     expect(setupCleanup).toHaveBeenCalledTimes(2);
   });
 
-  it("Tauri 生产环境下自动将相对插件 UI 入口解析为同进程回环绝对地址", async () => {
+  it("指定基础地址下自动将相对插件 UI 入口解析为回环绝对地址", async () => {
     const loadedUrls: string[] = [];
     const registry = new PluginUiRegistry({
       createContext: makeContext,
-      currentOrigin: "tauri://localhost",
+      currentOrigin: "http://127.0.0.1:18895",
       resolveBaseUrl: () => "http://127.0.0.1:18895",
       moduleLoader: async (url) => {
         loadedUrls.push(url);
@@ -212,7 +212,7 @@ describe("PluginUiRegistry 安全校验、动态加载、热重载与错误隔�
     const loadedUrls: string[] = [];
     const registry = new PluginUiRegistry({
       createContext: makeContext,
-      currentOrigin: "tauri://localhost",
+      currentOrigin: "http://127.0.0.1:18895",
       resolveBaseUrl: () => baseUrl,
       moduleLoader: async (url) => {
         loadedUrls.push(url);

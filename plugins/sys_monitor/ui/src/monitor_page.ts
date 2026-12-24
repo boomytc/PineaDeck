@@ -340,7 +340,7 @@ export function mountMonitorPage(container: HTMLElement, ctx: PluginUiContext): 
   }
 
   function scheduleNextPoll(): void {
-    if (disposed) {
+    if (disposed || doc.hidden) {
       return;
     }
     clearScheduledPoll();
@@ -753,7 +753,7 @@ export function mountMonitorPage(container: HTMLElement, ctx: PluginUiContext): 
   }
 
   async function pollNow(): Promise<void> {
-    if (disposed) {
+    if (disposed || doc.hidden) {
       return;
     }
     activeController?.abort();
@@ -851,6 +851,12 @@ export function mountMonitorPage(container: HTMLElement, ctx: PluginUiContext): 
     }
   };
 
+  const visibilityChanged = () => {
+    clearScheduledPoll();
+    if (doc.hidden) activeController?.abort();
+    else void pollNow();
+  };
+  doc.addEventListener("visibilitychange", visibilityChanged);
   const viewWindow = doc.defaultView;
   viewWindow?.addEventListener("popstate", handlePopState);
 
@@ -873,6 +879,7 @@ export function mountMonitorPage(container: HTMLElement, ctx: PluginUiContext): 
 
   return () => {
     disposed = true;
+    doc.removeEventListener("visibilitychange", visibilityChanged);
     viewWindow?.removeEventListener("popstate", handlePopState);
     clearScheduledPoll();
     activeController?.abort();

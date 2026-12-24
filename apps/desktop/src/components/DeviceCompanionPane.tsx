@@ -51,7 +51,7 @@ export interface DeviceCompanionPaneProps {
   boardError?: string | null;
   mirrorStatus: MirrorStatus;
   mirrorStreamUrl: string;
-  /** 可选实时二进制帧 WebSocket 端点（优先用于避免 macOS WKWebView MJPEG 冻结）。 */
+  /** 可选实时二进制帧 WebSocket 端点。 */
   mirrorWsUrl?: string;
   /** 全屏单主按钮协调：仅在主工作区无填充主按钮时置 true。 */
   promotePrimaryCta: boolean;
@@ -197,8 +197,14 @@ export function DeviceCompanionPane({
 
   const isStreaming =
     mirrorStatus.state === "streaming" || mirrorStatus.state === "switching";
+  const [visible, setVisible] = useState(() => !document.hidden);
+  useEffect(() => {
+    const onVisibility = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
   const shouldConnectStream =
-    open && boardConnected && !paused && (isStreaming || mirrorStatus.state === "starting");
+    visible && open && boardConnected && !paused && (isStreaming || mirrorStatus.state === "starting");
   const resolvedWsUrl = useMemo(
     () => resolveMirrorWsUrl(mirrorWsUrl, mirrorStreamUrl),
     [mirrorWsUrl, mirrorStreamUrl],
@@ -234,7 +240,7 @@ export function DeviceCompanionPane({
     }
   }, [open, isStreaming, mirrorStatus.state]);
 
-  // 优先通过 WebSocket 二进制帧直绘 <canvas>，规避 WKWebView MJPEG 冻结与帧积压；不可用时平滑回退 MJPEG <img>
+  // 优先通过 WebSocket 二进制帧直绘 <canvas>，只保留最新待绘制帧；不可用时平滑回退 MJPEG <img>
   useEffect(() => {
     if (!shouldConnectStream) {
       setStreamRenderMode("ws-connecting");
@@ -345,13 +351,6 @@ export function DeviceCompanionPane({
       }
     };
 
-    const handleVisibilityChange = (): void => {
-      if (!disposed && document.visibilityState === "visible") {
-        requestKeyframe();
-      }
-    };
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-
     const scheduleReconnect = (): void => {
       if (disposed || reconnectTimer !== null) {
         return;
@@ -443,7 +442,6 @@ export function DeviceCompanionPane({
     return () => {
       disposed = true;
       pendingBlob = null;
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;

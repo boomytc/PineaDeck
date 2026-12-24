@@ -9,7 +9,7 @@ import {
   PluginRpcError,
   resolveSafeRpcUrl,
 } from "../src/index.js";
-import type { DaemonEvent, PluginUiContext } from "../src/index.js";
+import type { DaemonEvent, PluginUiContext, TauriInvokeFn } from "../src/index.js";
 
 test("definePineaPlugin 校验合法模块并冻结返回", () => {
   const plugin = definePineaPlugin({
@@ -123,7 +123,7 @@ test("resolveSafeRpcUrl 仅允许站内相对路径与回环地址", () => {
   }
 });
 
-test("PluginRpcClient 封装安全 fetch、settings 与 Tauri invoke", async () => {
+test("PluginRpcClient 封装安全 fetch、settings 并兼容旧版 invoke 类型", async () => {
   const calls: Array<{ url: string; method: string; body?: string }> = [];
 
   const mockFetch: typeof fetch = async (input, init) => {
@@ -145,13 +145,13 @@ test("PluginRpcClient 封装安全 fetch、settings 与 Tauri invoke", async () 
     });
   };
 
+  const legacyInvoke: TauriInvokeFn = async <T>(command: string, args?: Record<string, unknown>) =>
+    ({ command, args }) as T;
   const client = new PluginRpcClient({
     pluginId: "sys_monitor",
     baseUrl: "http://127.0.0.1:8895",
     fetchImpl: mockFetch,
-    invokeImpl: async <T>(command: string, args?: Record<string, unknown>) => {
-      return { command, args } as T;
-    },
+    invokeImpl: legacyInvoke,
   });
 
   const settings = await client.getPluginSettings<{ interval_s: number }>();

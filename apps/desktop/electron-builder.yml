@@ -1,0 +1,37 @@
+appId: app.pineadeck.desktop
+productName: PineaDeck
+directories:
+  output: release
+files:
+  - dist-main/**
+  - icons/icon.png
+  - icons/trayTemplate*.png
+  - "!node_modules/**"
+extraResources:
+  - from: ../../target/release
+    to: bin
+    filter: [pinea, pinea.exe]
+  - from: dist
+    to: renderer
+  - from: ../../board_sdk/pinea_board
+    to: board_sdk/pinea_board
+    filter: ["**/*.py"]
+  - from: ../../plugins
+    to: plugins
+    filter:
+      - "*/plugin.yaml"
+      - "*/board/**/*"
+      - "*/ui/dist/**/*"
+      - "!**/__pycache__/**"
+      - "!**/*.pyc"
+mac:
+  icon: icons/icon.icns
+  category: public.app-category.utilities
+  target: dmg
+win:
+  icon: icons/icon.ico
+  target: nsis
+linux:
+  icon: icons/icon.png
+  category: Utility
+  target: AppImage

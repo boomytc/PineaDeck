@@ -173,7 +173,7 @@ export interface InstallSshKeyRequest {
 /** 一键复制诊断包结构（对齐后端 `GET /api/diagnostics`）。 */
 export interface DiagnosticsBundle {
   generated_at_ms: number;
-  transport?: "tauri" | "http";
+  transport?: "http";
   daemon: DaemonStatusSnapshot | null;
   paths: AppPaths | null;
   plugins: PluginConsoleItem[];

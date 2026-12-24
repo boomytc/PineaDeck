@@ -2,19 +2,6 @@ import type { SVGProps } from "react";
 
 type IconProps = SVGProps<SVGSVGElement>;
 
-/** 品牌徽标：几何结构与 `apps/desktop/index.html` favicon 严格一致。 */
-export function BrandMarkIcon(props: IconProps) {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" {...props}>
-      <rect x="2.5" y="3.5" width="19" height="15" rx="3.5" stroke="currentColor" strokeWidth="1.8" />
-      <rect x="6" y="7" width="5.5" height="4.5" rx="1" fill="currentColor" />
-      <rect x="13" y="7" width="5" height="8" rx="1" stroke="currentColor" strokeWidth="1.5" />
-      <rect x="6" y="13" width="5.5" height="2" rx="0.8" fill="currentColor" opacity="0.65" />
-      <path d="M8.5 21h7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-    </svg>
-  );
-}
-
 export function DeckIcon(props: IconProps) {
   return (
     <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true" {...props}>

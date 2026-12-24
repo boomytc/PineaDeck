@@ -7,7 +7,6 @@ members = [
     "crates/pinea-plugin-host",
     "crates/pinea-daemon",
     "apps/cli",
-    "apps/desktop/src-tauri",
 ]
 
 [workspace.package]

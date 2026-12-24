@@ -1,5 +1,7 @@
 //! `pinea` 命令行工具核心解析与命令执行实现。
 
+mod desktop;
+
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -29,6 +31,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Electron 专用入口。父进程通过管道管理其生命周期。
+    #[command(hide = true)]
+    Desktop {
+        #[arg(long)]
+        resources: std::path::PathBuf,
+        #[arg(long)]
+        renderer: std::path::PathBuf,
+    },
     /// 查看跨平台 OS 标准应用目录
     Paths {
         /// 以 JSON 格式输出
@@ -189,6 +199,9 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
 
 async fn dispatch(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Commands::Desktop { resources, renderer } => desktop::run(resources, renderer)
+            .await
+            .map_err(|err| err.to_string()),
         Commands::Paths { json } => {
             let paths = resolve_paths().map_err(|err| err.to_string())?;
             let output = format_paths_output(&paths, json)?;
@@ -201,11 +214,25 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
     }
 }
 
+fn claim_instance(paths: &AppPaths) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(&paths.state_dir)?;
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(paths.state_dir.join("daemon.lock"))?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
 async fn handle_daemon(action: DaemonAction) -> Result<(), String> {
     let paths = resolve_paths().map_err(|err| err.to_string())?;
 
     match action {
         DaemonAction::Start { port, host } => {
+            let _owner = claim_instance(&paths)
+                .map_err(|err| format!("无法独占守护进程状态目录: {err}"))?;
             let mut opts = DaemonOptions::from_paths(paths);
             opts.port_override = port;
             opts.host_override = host;

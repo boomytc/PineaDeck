@@ -4,7 +4,6 @@ import type { DaemonStatusSnapshot } from "../api/types";
 import type { ActiveRoute } from "../url_state";
 import {
   AlertCircleIcon,
-  BrandMarkIcon,
   CommandIcon,
   DeckIcon,
   LogsIcon,
@@ -142,7 +141,7 @@ export function Topbar({
           aria-label="返回应用首页"
           onClick={() => onSelectRoute({ kind: "builtin", id: "deck" })}
         >
-          <BrandMarkIcon />
+          <span className="brand-mark" aria-hidden="true" />
           <span className="brand-name">PineaDeck</span>
         </button>
 

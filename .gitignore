@@ -18,6 +18,7 @@ node_modules/
 .pnpm-store/
 dist-test/
 
-# Tauri generated schemas
-apps/desktop/src-tauri/gen/
+# Electron
+apps/desktop/release/
+apps/desktop/dist-main/
 

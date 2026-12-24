@@ -1,8 +1,0 @@
-{
-  "identifier": "default",
-  "description": "PineaDeck 主窗口最小权限集声明",
-  "windows": ["main"],
-  "permissions": [
-    "core:default"
-  ]
-}

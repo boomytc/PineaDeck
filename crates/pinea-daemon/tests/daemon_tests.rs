@@ -666,7 +666,7 @@ async fn websocket_events_streams_initial_and_live_events_and_enforces_origin() 
         assert_eq!(second_json["payload"]["message"], json!("WS_LIVE_EVENT_PING"));
     }
 
-    // 3. 携带 Tauri 专属可信 Origin 的 WS 握手应成功放行
+    // 3. 旧桌面源不再享有 WS 例外
     {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let req = format!(
@@ -681,8 +681,8 @@ async fn websocket_events_streams_initial_and_live_events_and_enforces_origin() 
             .unwrap();
         let resp_head = String::from_utf8_lossy(&buf[..n]);
         assert!(
-            resp_head.contains("101 Switching Protocols"),
-            "Tauri WebView Origin 应完成 WS 升级，实际: {resp_head}"
+            resp_head.contains("403 Forbidden"),
+            "跨源 WS 应拒绝升级，实际: {resp_head}"
         );
     }
 
@@ -691,17 +691,13 @@ async fn websocket_events_streams_initial_and_live_events_and_enforces_origin() 
 }
 
 #[tokio::test]
-async fn tauri_origins_cors_preflight_and_evil_origin_rejection() {
+async fn desktop_same_origin_cors_preflight_and_evil_origin_rejection() {
     let tmp = TempDir::new().unwrap();
     let runtime = make_test_runtime(&tmp).await;
     let app = build_router(Arc::clone(&runtime));
 
-    // 1. 放行全部 Tauri v2 跨平台可信源，且精确回显 Access-Control-Allow-Origin（严禁通配符 *）
-    for trusted_origin in [
-        "tauri://localhost",
-        "http://tauri.localhost",
-        "https://tauri.localhost",
-    ] {
+    // 1. 同端口回环源精确回显
+    for trusted_origin in ["http://127.0.0.1:8895", "http://localhost:8895"] {
         // 动态 ESM 插件模块加载
         let esm_resp = app
             .clone()
@@ -711,7 +707,7 @@ async fn tauri_origins_cors_preflight_and_evil_origin_rejection() {
                 Ipv4Addr::LOCALHOST,
                 Some("127.0.0.1:8895"),
                 Some(trusted_origin),
-                Some("cross-site"),
+                Some("same-origin"),
                 Body::empty(),
             ))
             .await
@@ -741,7 +737,7 @@ async fn tauri_origins_cors_preflight_and_evil_origin_rejection() {
                 Ipv4Addr::LOCALHOST,
                 Some("127.0.0.1:8895"),
                 Some(trusted_origin),
-                Some("cross-site"),
+                Some("same-origin"),
                 Body::empty(),
             ))
             .await
@@ -758,7 +754,7 @@ async fn tauri_origins_cors_preflight_and_evil_origin_rejection() {
             .headers()
             .contains_key(header::ACCESS_CONTROL_ALLOW_METHODS));
 
-        // 公开遥测端点对本机 Tauri 源同样返回精确 CORS 头
+        // 公开遥测端点对本机 回环源同样返回精确 CORS 头
         let telemetry_resp = app
             .clone()
             .oneshot(req_with_peer(
@@ -767,7 +763,7 @@ async fn tauri_origins_cors_preflight_and_evil_origin_rejection() {
                 Ipv4Addr::LOCALHOST,
                 Some("127.0.0.1:8895"),
                 Some(trusted_origin),
-                Some("cross-site"),
+                Some("same-origin"),
                 Body::empty(),
             ))
             .await
@@ -784,6 +780,7 @@ async fn tauri_origins_cors_preflight_and_evil_origin_rejection() {
 
     // 2. 严格拒绝普通外域、伪造 Tauri 子域及非回环 IP 携带 Tauri Origin
     for bad_origin in [
+        "tauri://localhost", "https://tauri.localhost", "http://tauri.localhost", "null",
         "https://evil.example",
         "http://evil.example:8895",
         "tauri://evil.localhost",
@@ -860,7 +857,7 @@ async fn tauri_origins_cors_preflight_and_evil_origin_rejection() {
         .unwrap();
     assert_eq!(remote_tauri.status(), StatusCode::FORBIDDEN);
 
-    // 4. Tauri WebView <img> GET 子资源（无 Origin，携带 Tauri Referer + cross-site）放行
+    // 4. Tauri WebView <img> GET 子资源（无 Origin，携带旧 Referer + cross-site）拒绝
     let mut img_req = req_with_peer(
         "GET",
         "/api/board/mirror/status",
@@ -875,7 +872,7 @@ async fn tauri_origins_cors_preflight_and_evil_origin_rejection() {
         "http://tauri.localhost/index.html".parse().unwrap(),
     );
     let img_resp = app.clone().oneshot(img_req).await.unwrap();
-    assert_eq!(img_resp.status(), StatusCode::OK);
+    assert_eq!(img_resp.status(), StatusCode::FORBIDDEN);
 
     // 5. POST 请求伪造 Referer 但无合法 Origin + cross-site 仍被拦截
     let mut post_req = req_with_peer(
@@ -894,8 +891,7 @@ async fn tauri_origins_cors_preflight_and_evil_origin_rejection() {
     let post_resp = app.clone().oneshot(post_req).await.unwrap();
     assert_eq!(post_resp.status(), StatusCode::FORBIDDEN);
 
-    // 6. Windows Tauri (`https://tauri.localhost` -> `http://127.0.0.1`) `<img>` 降级剥离 Referer：
-    //    对只读媒体 GET 路径携带 `Sec-Fetch-Dest: image` 且无非可信 Origin/Referer 予以放行（不再 403）
+    // 6. 只读媒体也不得从其他站点加载
     for media_path in [
         "/api/board/apps/sys_monitor/icon",
         "/api/board/mirror/snapshot",
@@ -913,10 +909,10 @@ async fn tauri_origins_cors_preflight_and_evil_origin_rejection() {
             .headers_mut()
             .insert("sec-fetch-dest", "image".parse().unwrap());
         let win_img_resp = app.clone().oneshot(win_img_req).await.unwrap();
-        assert_ne!(
+        assert_eq!(
             win_img_resp.status(),
             StatusCode::FORBIDDEN,
-            "Windows Tauri <img> 加载 {media_path} 不得被回环中间件 403 拦截"
+            "跨源加载 {media_path} 必须被回环中间件 403 拦截"
         );
     }
 

@@ -160,7 +160,7 @@ pub fn build_router(runtime: Arc<DaemonRuntime>) -> Router {
         server_port: runtime.http_port(),
     };
 
-    // 面向 USB / LAN 板端开放的只读遥测端点（零凭据、零控制权限；对本机 Tauri/回环源回显精确 CORS）
+    // 面向 USB / LAN 板端开放的只读遥测端点（零凭据、零控制权限；对本机回环源回显精确 CORS）
     let public_routes = Router::new()
         .route("/api/plugins/sys_monitor/telemetry", get(get_telemetry))
         .route("/api/telemetry", get(get_telemetry))
