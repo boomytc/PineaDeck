@@ -794,6 +794,21 @@ describe("v2 URL 状态、三大核心视图与主壳集成回归测试", () => 
     expect(screen.getByText("暂无插件")).toBeDefined();
   });
 
+  it("仅设置临时密码时不误报钥匙串读取失败", async () => {
+    writeRouteToUrl({ kind: "builtin", id: "settings" });
+    const client = createStubClient({
+      getCredentialStatus: async () => ({
+        auth_mode: "password_memory",
+        has_memory_password: true,
+        has_keychain_password: null,
+        detected_key_path: null,
+      }),
+    });
+    render(<App client={client} />);
+    expect(await screen.findByText(/未查询系统钥匙串/)).toBeDefined();
+    expect(screen.getByRole("button", { name: "清除密码" })).toBeDefined();
+  });
+
   it("App 主壳：未连接应用页自动隐藏重复伴随栏、顶栏接入 ⌘K 命令面板、清空日志支持 5 秒撤销恢复", async () => {
     const stubClient = createStubClient();
     const { container } = render(<App client={stubClient} />);

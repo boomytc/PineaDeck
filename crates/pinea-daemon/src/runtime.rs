@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +24,7 @@ use pinea_device::mirror::{MirrorSessionManager, MirrorSubscription};
 use pinea_device::packager::{package_and_deploy_plugin, sync_app_endpoints, PackageRequest};
 use pinea_device::ssh::{RusshTransport, SshClient, SshTransport};
 use pinea_paths::ensure_dirs;
-use pinea_plugin_host::settings::atomic_write_bytes;
+use pinea_plugin_host::settings::{atomic_write_bytes, lock_settings_file};
 use pinea_plugin_host::{
     BuiltinServiceController, PluginConsoleView, PluginHost, PluginHostConfig,
 };
@@ -64,7 +64,7 @@ pub struct DaemonRuntimeMeta {
 pub struct CredentialStatusResponse {
     pub auth_mode: SshAuthMode,
     pub has_memory_password: bool,
-    pub has_keychain_password: bool,
+    pub has_keychain_password: Option<bool>,
     pub detected_key_path: Option<String>,
 }
 
@@ -96,6 +96,24 @@ impl std::fmt::Debug for InstallSshKeyRequest {
     }
 }
 
+impl From<pinea_device::credential::CredentialStatusSummary> for CredentialStatusResponse {
+    fn from(summary: pinea_device::credential::CredentialStatusSummary) -> Self {
+        let detected_key_path = summary.local_public_keys.first().map(|key| {
+            key.private_path
+                .as_ref()
+                .unwrap_or(&key.pub_path)
+                .to_string_lossy()
+                .into_owned()
+        });
+        Self {
+            auth_mode: summary.auth_mode,
+            has_memory_password: summary.has_memory_password,
+            has_keychain_password: summary.has_keychain_password,
+            detected_key_path,
+        }
+    }
+}
+
 /// 顶层配置局部更新补丁（对齐前端 `Partial<PineaConfig>`）。
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ConfigPatch {
@@ -105,6 +123,29 @@ pub struct ConfigPatch {
     pub tray: Option<TrayConfig>,
     pub theme: Option<ThemeMode>,
     pub external_plugins: Option<Vec<ExternalPluginEntry>>,
+}
+
+impl ConfigPatch {
+    fn apply(self, next: &mut PineaConfig) {
+        if let Some(server) = self.server {
+            next.server = server;
+        }
+        if let Some(board) = self.board {
+            next.board = board;
+        }
+        if let Some(mirror) = self.mirror {
+            next.mirror = mirror;
+        }
+        if let Some(tray) = self.tray {
+            next.tray = tray;
+        }
+        if let Some(theme) = self.theme {
+            next.theme = theme;
+        }
+        if let Some(entries) = self.external_plugins {
+            next.external_plugins = entries;
+        }
+    }
 }
 
 /// 脱敏诊断包（供 `/api/diagnostics` 导出）。
@@ -249,6 +290,9 @@ pub struct DaemonRuntime {
     degraded_reason: RwLock<Option<String>>,
     started_at_ms: AtomicU64,
     active_http_port: AtomicU64,
+    bind_host: String,
+    loopback_only: AtomicBool,
+    config_updates: Mutex<()>,
     paths: AppPaths,
     sdk_package_dir: Option<PathBuf>,
     config: RwLock<PineaConfig>,
@@ -270,22 +314,20 @@ impl DaemonRuntime {
     pub fn new(options: DaemonOptions) -> DaemonResult<Arc<Self>> {
         ensure_dirs(&options.paths)?;
 
-        let mut config = load_or_bootstrap_config(&options.paths)?;
-        if let Some(port) = options.port_override {
-            if port == 0 {
-                return Err(DaemonError::InvalidArgument(
-                    "HTTP 端口必须位于 1-65535 之间".to_string(),
-                ));
-            }
-            config.server.port = port;
+        let config = load_or_bootstrap_config(&options.paths)?;
+        let port = options.port_override.unwrap_or(config.server.port);
+        if port == 0 {
+            return Err(DaemonError::InvalidArgument(
+                "HTTP 端口必须位于 1-65535 之间".into(),
+            ));
         }
-        if let Some(host) = options.host_override {
-            let trimmed = host.trim();
-            if !trimmed.is_empty() {
-                config.server.host = trimmed.to_string();
-            }
-        }
-        config.validate()?;
+        let bind_host = options
+            .host_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&config.server.host)
+            .to_owned();
 
         let (event_tx, _) = broadcast::channel(512);
         let root_cancel = CancellationToken::new();
@@ -302,9 +344,11 @@ impl DaemonRuntime {
             (None, None) => Arc::new(CredentialProvider::default()),
         };
 
-        let transport: Arc<dyn SshTransport> = options
-            .ssh_transport
-            .unwrap_or_else(|| Arc::new(RusshTransport::new()));
+        let transport: Arc<dyn SshTransport> = options.ssh_transport.unwrap_or_else(|| {
+            Arc::new(RusshTransport::with_host_keys(
+                options.paths.config_dir.join("host_keys"),
+            ))
+        });
         let ssh = SshClient::new(transport, config.board.clone(), Arc::clone(&credentials));
         let apps = Arc::new(BoardAppsManager::new(ssh.clone(), &options.paths));
         let mirror = MirrorSessionManager::new(ssh.clone(), &config.mirror, root_cancel.clone());
@@ -327,7 +371,7 @@ impl DaemonRuntime {
             root_cancel.clone(),
         );
 
-        let initial_port = u64::from(config.server.port);
+        let initial_port = u64::from(port);
         let sdk_package_dir = options.sdk_package_dir.or_else(|| {
             options
                 .project_root
@@ -341,6 +385,11 @@ impl DaemonRuntime {
             degraded_reason: RwLock::new(None),
             started_at_ms: AtomicU64::new(0),
             active_http_port: AtomicU64::new(initial_port),
+            loopback_only: AtomicBool::new(crate::security::is_loopback_host_header(Some(
+                &bind_host,
+            ))),
+            bind_host,
+            config_updates: Mutex::new(()),
             paths: options.paths,
             sdk_package_dir,
             config: RwLock::new(config),
@@ -429,6 +478,14 @@ impl DaemonRuntime {
         self.log_hub.info("daemon", "PineaDeck 守护进程已安全停止");
     }
 
+    pub fn set_bound_http_addr(&self, addr: std::net::SocketAddr) {
+        self.loopback_only.store(
+            crate::security::is_loopback_ip(addr.ip()),
+            Ordering::Relaxed,
+        );
+        self.set_bound_http_port(addr.port());
+    }
+
     /// 记录实际绑定后的 HTTP 监听端口（支持端口 `0` 动态分配并在 `daemon.json` 中同步更新）。
     pub fn set_bound_http_port(&self, port: u16) {
         self.active_http_port
@@ -441,6 +498,14 @@ impl DaemonRuntime {
     /// 返回当前生效 HTTP 监听端口。
     pub fn http_port(&self) -> u16 {
         self.active_http_port.load(Ordering::Relaxed) as u16
+    }
+
+    pub fn bind_host(&self) -> &str {
+        &self.bind_host
+    }
+
+    fn loopback_only(&self) -> bool {
+        self.loopback_only.load(Ordering::Relaxed)
     }
 
     /// 返回当前守护进程状态。
@@ -534,70 +599,58 @@ impl DaemonRuntime {
         }
     }
 
-    /// 局部更新并持久化顶层配置到 `<config_dir>/config.yaml`。
+    // 调用方持有 config_updates 直到运行时副作用完成。文件锁仅覆盖同步磁盘操作。
+    fn edit_config(
+        &self,
+        edit: impl FnOnce(&PineaConfig) -> DaemonResult<ConfigPatch>,
+    ) -> DaemonResult<PineaConfig> {
+        let path = self.paths.config_file();
+        let _lock = lock_settings_file(&path)?;
+        let raw = fs::read_to_string(&path).map_err(|source| DaemonError::Io { path, source })?;
+        let mut base: PineaConfig = serde_yaml::from_str(&raw)?;
+        let patch = edit(&base)?;
+        let board_changed = patch.board.is_some();
+        patch.clone().apply(&mut base);
+        let mut effective = apply_local_config(&self.paths, serde_yaml::to_value(&base)?)?;
+        let mut requested = effective.clone();
+        patch.apply(&mut requested);
+        if requested != effective {
+            return Err(DaemonError::InvalidState(
+                "当前修改会被 config.local.yaml 覆盖，请先修改或移除对应覆盖项".into(),
+            ));
+        }
+        write_config_locked(&self.paths, &base)?;
+        let mut current = self
+            .config
+            .write()
+            .map_err(|_| DaemonError::InvalidState("配置锁异常".into()))?;
+        // 连接栏的临时主机只存在于运行时，其他设置保存不能改变当前连接。
+        if !board_changed {
+            effective.board = current.board.clone();
+        } else if effective.board != current.board {
+            self.ssh.update_device_config(effective.board.clone())?;
+        }
+        *current = effective.clone();
+        Ok(effective)
+    }
+
     pub async fn update_config(self: &Arc<Self>, patch: ConfigPatch) -> DaemonResult<PineaConfig> {
-        let mut next = self.config();
-        let mut board_changed = false;
-        let mut external_changed = false;
-
-        if let Some(server) = patch.server {
-            next.server = server;
-        }
-        if let Some(board) = patch.board {
-            next.board = board;
-            board_changed = true;
-        }
-        if let Some(mirror) = patch.mirror {
-            next.mirror = mirror;
-        }
-        if let Some(tray) = patch.tray {
-            next.tray = tray;
-        }
-        if let Some(theme) = patch.theme {
-            next.theme = theme;
-        }
-        if let Some(external_plugins) = patch.external_plugins {
-            next.external_plugins = external_plugins;
-            external_changed = true;
-        }
-
-        next.validate()?;
-        save_config_file(&self.paths, &next)?;
-
-        if let Ok(mut guard) = self.config.write() {
-            *guard = next.clone();
-        }
-        if board_changed {
-            self.ssh.update_device_config(next.board.clone())?;
-        }
-        if external_changed {
-            let _ = self
-                .plugin_host
+        let _update = self.config_updates.lock().await;
+        let previous = self.config().external_plugins;
+        let next = self.edit_config(|_| Ok(patch))?;
+        if previous != next.external_plugins {
+            self.plugin_host
                 .reload_all(next.external_plugins.clone())
                 .await;
         }
-
         self.log_hub.info("daemon", "守护进程配置已保存");
         Ok(next)
     }
 
     /// 返回脱敏凭据状态摘要（严禁返回明文密码）。
-    pub fn credential_status(&self) -> CredentialStatusResponse {
+    pub fn credential_status(&self) -> DaemonResult<CredentialStatusResponse> {
         let cfg = self.config();
-        let summary = self.credentials.status_summary(&cfg.board);
-        let detected_key_path = summary.local_public_keys.first().map(|key| {
-            key.private_path
-                .as_ref()
-                .unwrap_or(&key.pub_path)
-                .to_string_lossy()
-                .into_owned()
-        });
-        CredentialStatusResponse {
-            auth_mode: summary.auth_mode,
-            has_memory_password: summary.has_memory_password,
-            has_keychain_password: summary.has_keychain_password,
-            detected_key_path,
-        }
+        Ok(self.credentials.status_summary(&cfg.board)?.into())
     }
 
     /// 设置临时内存密码或写入操作系统钥匙串（严禁打印或落盘到配置文件）。
@@ -611,23 +664,31 @@ impl DaemonRuntime {
         }
         let cfg = self.config();
         let cred = SshRuntimeCredential::new(password);
-        self.credentials.set_memory_password(cred.clone())?;
         if persist_keychain {
             self.credentials.save_keychain_password(&cfg.board, &cred)?;
+        }
+        self.credentials.set_memory_password(cred)?;
+        if persist_keychain {
             self.log_hub.info("device", "SSH 密码已安全保存至系统钥匙串");
         } else {
             self.log_hub.info("device", "已更新进程内存 SSH 临时凭据");
         }
-        Ok(self.credential_status())
+        Ok(self
+            .credentials
+            .status_with_keychain_state(&cfg.board, persist_keychain.then_some(true))
+            .into())
     }
 
     /// 清除内存密码及系统钥匙串中保存的密码。
     pub fn clear_runtime_password(&self) -> DaemonResult<CredentialStatusResponse> {
         let cfg = self.config();
         self.credentials.clear_memory_password()?;
-        let _ = self.credentials.delete_keychain_password(&cfg.board);
+        self.credentials.delete_keychain_password(&cfg.board)?;
         self.log_hub.info("device", "已清除所有已存 SSH 密码凭据");
-        Ok(self.credential_status())
+        Ok(self
+            .credentials
+            .status_with_keychain_state(&cfg.board, Some(false))
+            .into())
     }
 
     /// 一键将本机公钥下发到板端 `authorized_keys`。
@@ -717,6 +778,7 @@ impl DaemonRuntime {
         &self,
         preferred_host: Option<&str>,
     ) -> DaemonResult<DeviceScanResult> {
+        let update = self.config_updates.lock().await;
         let cleaned_preferred = preferred_host.map(str::trim).filter(|h| !h.is_empty());
         let mut cfg = self.config();
         let validated_preferred = if let Some(host) = cleaned_preferred {
@@ -732,6 +794,7 @@ impl DaemonRuntime {
             None
         };
 
+        drop(update);
         self.set_board_summary(BoardConnectionSummary {
             state: BoardConnectionState::Connecting,
             active_host: None,
@@ -746,17 +809,23 @@ impl DaemonRuntime {
         self.set_board_summary(summary.clone());
 
         let ips = detect_host_ips();
-        let endpoints = build_board_endpoints(
-            summary.active_host.as_deref(),
-            &cfg.board.hosts,
-            self.http_port(),
-            &ips,
-        );
+        let endpoints = if self.loopback_only() {
+            Vec::new()
+        } else {
+            build_board_endpoints(
+                summary.active_host.as_deref(),
+                &cfg.board.hosts,
+                self.http_port(),
+                &ips,
+            )
+        };
 
         if let Some(active_host) = summary.active_host.as_deref() {
             self.log_hub
                 .info("device", format!("已连接松果 CAM 设备: {active_host}"));
-            self.sync_all_board_endpoints(active_host).await;
+            if !self.loopback_only() {
+                self.sync_all_board_endpoints(active_host).await;
+            }
             if let Ok(snap) = self.apps.list_apps().await {
                 let installed: HashSet<String> = snap.apps.into_iter().map(|a| a.id).collect();
                 self.plugin_host.update_installed_board_apps(installed);
@@ -895,6 +964,7 @@ impl DaemonRuntime {
     /// 重新读取磁盘 `<config_dir>/config.yaml`（含可选 `config.local.yaml`）中的 `external_plugins`，
     /// 全量重载插件注册表并自动启动声明了 `auto_start` 或内置的插件服务。
     pub async fn reload_plugins_from_disk(self: &Arc<Self>) -> DaemonResult<Vec<PluginConsoleView>> {
+        let _update = self.config_updates.lock().await;
         let disk_cfg = load_or_bootstrap_config(&self.paths)?;
         let external = disk_cfg.external_plugins;
         if let Ok(mut guard) = self.config.write() {
@@ -940,6 +1010,7 @@ impl DaemonRuntime {
         let endpoint_spec = meta
             .endpoint_path
             .as_deref()
+            .filter(|_| !self.loopback_only())
             .map(|path| (self.http_port(), path));
 
         let outcome = package_and_deploy_plugin(
@@ -980,23 +1051,23 @@ impl DaemonRuntime {
                 "外部插件必须提供目录 path，或提供 id 与非空 command".to_string(),
             ));
         }
-        let mut cfg = self.config();
-        if !entry.id.trim().is_empty()
-            && cfg
-                .external_plugins
-                .iter()
-                .any(|existing| existing.id == entry.id.trim())
-        {
-            return Err(DaemonError::InvalidArgument(format!(
-                "已存在同 ID 外部插件: {}",
-                entry.id.trim()
-            )));
-        }
-        cfg.external_plugins.push(entry);
-        save_config_file(&self.paths, &cfg)?;
-        if let Ok(mut guard) = self.config.write() {
-            *guard = cfg.clone();
-        }
+        let _update = self.config_updates.lock().await;
+        let cfg = self.edit_config(|cfg| {
+            if !entry.id.trim().is_empty()
+                && cfg.external_plugins.iter().any(|e| e.id == entry.id.trim())
+            {
+                return Err(DaemonError::InvalidArgument(format!(
+                    "已存在同 ID 外部插件: {}",
+                    entry.id.trim()
+                )));
+            }
+            let mut entries = cfg.external_plugins.clone();
+            entries.push(entry);
+            Ok(ConfigPatch {
+                external_plugins: Some(entries),
+                ..Default::default()
+            })
+        })?;
         let list = self.plugin_host.reload_all(cfg.external_plugins).await;
         self.log_hub.info("plugin", "已注册外部插件并重新扫描插件列表");
         Ok(list)
@@ -1004,44 +1075,23 @@ impl DaemonRuntime {
 
     /// 按 ID 移除外部插件并重载插件列表。
     pub async fn remove_external_plugin(self: &Arc<Self>, plugin_id: &str) -> DaemonResult<()> {
-        let mut cfg = self.config();
-        let before = cfg.external_plugins.len();
-        cfg.external_plugins.retain(|entry| {
-            if !entry.id.trim().is_empty() && entry.id.trim() == plugin_id {
-                return false;
+        let _update = self.config_updates.lock().await;
+        let (index, entry) = self.plugin_host.external_entry(plugin_id).ok_or_else(|| {
+            pinea_plugin_host::error::PluginHostError::NotFound(plugin_id.to_owned())
+        })?;
+        let cfg = self.edit_config(|cfg| {
+            if cfg.external_plugins.get(index) != Some(&entry) {
+                return Err(DaemonError::InvalidState(
+                    "外部插件配置已变化，请重载后重试".into(),
+                ));
             }
-            if !entry.path.trim().is_empty() {
-                let dir = expand_tilde_path(entry.path.trim());
-                if let Ok(raw) = fs::read_to_string(dir.join("plugin.yaml")) {
-                    if let Ok(manifest) = pinea_protocol::PluginManifest::from_yaml_str(&raw) {
-                        if manifest.id == plugin_id {
-                            return false;
-                        }
-                    }
-                }
-                if dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| name == plugin_id)
-                {
-                    return false;
-                }
-            }
-            true
-        });
-
-        if cfg.external_plugins.len() == before {
-            return Err(DaemonError::PluginHost(
-                pinea_plugin_host::error::PluginHostError::NotFound(format!(
-                    "未找到可移除的外部插件: {plugin_id}"
-                )),
-            ));
-        }
-
-        save_config_file(&self.paths, &cfg)?;
-        if let Ok(mut guard) = self.config.write() {
-            *guard = cfg.clone();
-        }
+            let mut entries = cfg.external_plugins.clone();
+            entries.remove(index);
+            Ok(ConfigPatch {
+                external_plugins: Some(entries),
+                ..Default::default()
+            })
+        })?;
         let _ = self.plugin_host.reload_all(cfg.external_plugins).await;
         self.log_hub
             .info("plugin", format!("已移除外部插件: {plugin_id}"));
@@ -1154,21 +1204,25 @@ impl DaemonRuntime {
 /// 读取 `<config_dir>/config.yaml`（并可选合并 `config.local.yaml`）；若不存在则自动写入默认配置。
 pub fn load_or_bootstrap_config(paths: &AppPaths) -> DaemonResult<PineaConfig> {
     let main_path = paths.config_file();
-    let local_path = paths.local_config_file();
+    let _lock = lock_settings_file(&main_path)?;
 
     if !main_path.is_file() {
         let default_cfg = PineaConfig::default();
-        save_config_file(paths, &default_cfg)?;
-        if !local_path.is_file() {
-            return Ok(default_cfg);
-        }
+        write_config_locked(paths, &default_cfg)?;
     }
 
     let base_raw = fs::read_to_string(&main_path).map_err(|source| DaemonError::Io {
         path: main_path.clone(),
         source,
     })?;
-    let mut merged_val: serde_yaml::Value = serde_yaml::from_str(&base_raw)?;
+    apply_local_config(paths, serde_yaml::from_str(&base_raw)?)
+}
+
+fn apply_local_config(
+    paths: &AppPaths,
+    mut merged_val: serde_yaml::Value,
+) -> DaemonResult<PineaConfig> {
+    let local_path = paths.local_config_file();
 
     if local_path.is_file() {
         let local_raw = fs::read_to_string(&local_path).map_err(|source| DaemonError::Io {
@@ -1186,6 +1240,11 @@ pub fn load_or_bootstrap_config(paths: &AppPaths) -> DaemonResult<PineaConfig> {
 
 /// 将 `PineaConfig` 原子写入 `<config_dir>/config.yaml`（严禁包含明文密码）。
 pub fn save_config_file(paths: &AppPaths, config: &PineaConfig) -> DaemonResult<()> {
+    let _lock = lock_settings_file(&paths.config_file())?;
+    write_config_locked(paths, config)
+}
+
+fn write_config_locked(paths: &AppPaths, config: &PineaConfig) -> DaemonResult<()> {
     config.validate()?;
     let yaml_text = serde_yaml::to_string(config)?;
     atomic_write_bytes(&paths.config_file(), yaml_text.as_bytes())?;

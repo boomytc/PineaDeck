@@ -1106,11 +1106,22 @@ async fn device_connect_respects_preferred_host_over_usb_priority() {
     let runtime = DaemonRuntime::new(opts).unwrap();
     runtime.start().await.unwrap();
 
+    runtime.set_bound_http_addr("[::1]:18001".parse().unwrap());
     // 默认配置 hosts 为 ["10.79.64.1"]；显式指定 LAN 主机时必须优先直连该主机，不被 USB 强插队
     let res = runtime
         .scan_or_connect_device(Some("192.168.1.50"))
         .await
         .unwrap();
+    assert!(res.endpoints.is_empty());
+    runtime
+        .update_config(pinea_daemon::ConfigPatch {
+            theme: Some(pinea_protocol::ThemeMode::Dark),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let disk = pinea_daemon::load_or_bootstrap_config(&test_paths(tmp.path())).unwrap();
+    assert!(!disk.board.hosts.iter().any(|host| host == "192.168.1.50"));
     assert_eq!(res.board.active_host.as_deref(), Some("192.168.1.50"));
     assert_eq!(
         runtime.config().board.hosts.first().map(String::as_str),
@@ -1160,4 +1171,137 @@ async fn read_ws_text_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> String
     })
     .await
     .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_config_updates_preserve_other_fields_and_ignore_runtime_overrides() {
+    use pinea_daemon::{load_or_bootstrap_config, ConfigPatch};
+    use pinea_protocol::{PineaConfig, ThemeMode};
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    let mut opts = DaemonOptions::from_paths(paths.clone());
+    opts.host_override = Some("127.0.0.1".into());
+    opts.port_override = Some(19001);
+    let first = DaemonRuntime::new(opts).unwrap();
+    let second = DaemonRuntime::new(DaemonOptions::from_paths(paths.clone())).unwrap();
+    assert_eq!(first.bind_host(), "127.0.0.1");
+    assert_eq!(first.http_port(), 19001);
+    let mut jobs = Vec::new();
+    for i in 0..16 {
+        let rt = if i % 2 == 0 {
+            first.clone()
+        } else {
+            second.clone()
+        };
+        jobs.push(tokio::spawn(async move {
+            let mut patch = ConfigPatch::default();
+            if i % 2 == 0 {
+                patch.theme = Some(ThemeMode::Dark);
+            } else {
+                let mut tray = rt.config().tray;
+                tray.start_minimized = true;
+                patch.tray = Some(tray);
+            }
+            rt.update_config(patch).await.unwrap();
+        }));
+    }
+    for job in jobs {
+        job.await.unwrap();
+    }
+    let saved = load_or_bootstrap_config(&paths).unwrap();
+    assert_eq!(saved.server, PineaConfig::default().server);
+    assert_eq!(saved.theme, ThemeMode::Dark);
+    assert!(saved.tray.start_minimized);
+}
+
+#[tokio::test]
+async fn broken_plugin_can_be_removed_by_its_displayed_id() {
+    let tmp = TempDir::new().unwrap();
+    let runtime = make_test_runtime(&tmp).await;
+    let list = runtime
+        .add_external_plugin(pinea_protocol::ExternalPluginEntry {
+            path: tmp.path().join("missing").to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let broken = list
+        .iter()
+        .find(|p| p.runtime.source == pinea_protocol::PluginSource::External)
+        .unwrap();
+    assert!(runtime.remove_external_plugin("sys_monitor").await.is_err());
+    runtime
+        .remove_external_plugin(&broken.runtime.id)
+        .await
+        .unwrap();
+    assert!(runtime.config().external_plugins.is_empty());
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn keychain_failure_is_not_reported_as_absence_or_success() {
+    use pinea_device::{DeviceError, DeviceResult, SecretStore};
+    use pinea_protocol::SshRuntimeCredential;
+    struct Locked;
+    impl SecretStore for Locked {
+        fn get_password(&self, _: &str, _: &str) -> DeviceResult<Option<SshRuntimeCredential>> {
+            Err(DeviceError::Credential("locked".into()))
+        }
+        fn set_password(&self, _: &str, _: &str, _: &SshRuntimeCredential) -> DeviceResult<()> {
+            unreachable!()
+        }
+        fn delete_password(&self, _: &str, _: &str) -> DeviceResult<()> {
+            Err(DeviceError::Credential("delete denied".into()))
+        }
+    }
+    let tmp = TempDir::new().unwrap();
+    let mut opts = DaemonOptions::from_paths(test_paths(tmp.path()));
+    opts.secret_store = Some(Some(Arc::new(Locked)));
+    let runtime = DaemonRuntime::new(opts).unwrap();
+    assert!(runtime
+        .credential_status()
+        .unwrap_err()
+        .to_string()
+        .contains("locked"));
+    let receipt = runtime
+        .set_runtime_password("temporary".into(), false)
+        .unwrap();
+    assert!(receipt.has_memory_password);
+    assert_eq!(receipt.has_keychain_password, None);
+    assert!(runtime
+        .clear_runtime_password()
+        .unwrap_err()
+        .to_string()
+        .contains("delete denied"));
+}
+
+#[tokio::test]
+async fn local_overrides_cannot_silently_redirect_config_updates() {
+    use pinea_daemon::ConfigPatch;
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    let runtime = DaemonRuntime::new(DaemonOptions::from_paths(paths.clone())).unwrap();
+    let before = fs::read(paths.config_file()).unwrap();
+    fs::write(
+        paths.local_config_file(),
+        "board:\n  user: fixed\nexternal_plugins: []\n",
+    )
+    .unwrap();
+    let mut board = runtime.config().board;
+    board.user = "requested".into();
+    assert!(runtime
+        .update_config(ConfigPatch {
+            board: Some(board),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    assert!(runtime
+        .add_external_plugin(pinea_protocol::ExternalPluginEntry {
+            path: tmp.path().join("plugin").to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    assert_eq!(fs::read(paths.config_file()).unwrap(), before);
 }

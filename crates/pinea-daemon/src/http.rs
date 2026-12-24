@@ -266,7 +266,7 @@ pub async fn serve_with_listener(
     let local_addr = listener
         .local_addr()
         .map_err(|err| DaemonError::Http(format!("读取监听地址失败: {err}")))?;
-    runtime.set_bound_http_port(local_addr.port());
+    runtime.set_bound_http_addr(local_addr);
 
     let app = build_router(Arc::clone(&runtime));
     let cancel = runtime.cancel_token();
@@ -288,8 +288,7 @@ pub async fn serve_with_listener(
 
 /// 按配置绑定 `host:port` 并运行 HTTP/WS 服务直至优雅停机。
 pub async fn serve_http(runtime: Arc<DaemonRuntime>) -> DaemonResult<()> {
-    let cfg = runtime.config();
-    let bind_addr = format!("{}:{}", cfg.server.host, runtime.http_port());
+    let bind_addr = format!("{}:{}", runtime.bind_host(), runtime.http_port());
     let listener = TcpListener::bind(&bind_addr)
         .await
         .map_err(|err| DaemonError::Http(format!("绑定监听地址 {bind_addr} 失败: {err}")))?;
@@ -338,8 +337,10 @@ async fn put_config(
 
 // ==================== 设备连接、认证与板端应用 ====================
 
-async fn get_credential_status(State(runtime): State<Arc<DaemonRuntime>>) -> impl IntoResponse {
-    Json(runtime.credential_status())
+async fn get_credential_status(
+    State(runtime): State<Arc<DaemonRuntime>>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(runtime.credential_status()?))
 }
 
 async fn post_set_password(

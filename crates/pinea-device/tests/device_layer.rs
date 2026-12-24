@@ -220,7 +220,7 @@ fn credential_redaction_and_memory_secret_store() {
     assert!(!format!("{provider:?}").contains(secret_raw));
 
     let mut cfg = test_device_config_with_password();
-    let summary_json = serde_json::to_string(&provider.status_summary(&cfg)).unwrap();
+    let summary_json = serde_json::to_string(&provider.status_summary(&cfg).unwrap()).unwrap();
     assert!(!summary_json.contains(secret_raw));
 
     // 内存钥匙串存取验证（不触碰真实 OS 钥匙串）

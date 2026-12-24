@@ -275,6 +275,17 @@ async fn embedded_daemon_host_starts_binds_and_cleans_up_and_preserves_external_
             format!("http://127.0.0.1:{}", host.bound_port())
         );
 
+        host.runtime()
+            .update_config(pinea_daemon::ConfigPatch {
+                theme: Some(pinea_protocol::ThemeMode::Dark),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let disk = pinea_daemon::load_or_bootstrap_config(&paths).unwrap();
+        assert_eq!(disk.server, cfg.server);
+        assert_eq!(disk.theme, pinea_protocol::ThemeMode::Dark);
+
         // 外部 daemon.json 必须原封不动保留
         let preserved = read_running_daemon_meta(&paths).expect("外部 daemon.json 不得被删除");
         assert_eq!(preserved, external_meta);

@@ -84,10 +84,10 @@ impl EmbeddedDaemonHost {
                 }
             };
 
-        let bound_port = listener
+        let bound_addr = listener
             .local_addr()
-            .map_err(|err| format!("读取已绑定监听端口失败: {err}"))?
-            .port();
+            .map_err(|err| format!("读取已绑定监听端口失败: {err}"))?;
+        let bound_port = bound_addr.port();
 
         let (effective_paths, fallback_state_dir) = if fallback_port_used {
             let isolated_state = standard_paths
@@ -108,7 +108,7 @@ impl EmbeddedDaemonHost {
 
         let runtime =
             DaemonRuntime::new(opts).map_err(|err| format!("初始化内嵌守护进程失败: {err}"))?;
-        runtime.set_bound_http_port(bound_port);
+        runtime.set_bound_http_addr(bound_addr);
 
         if let Err(err) = runtime.start().await {
             if let Some(dir) = &fallback_state_dir {

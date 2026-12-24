@@ -159,7 +159,7 @@ export interface DeviceScanResult {
 export interface CredentialStatus {
   auth_mode: SshAuthMode;
   has_memory_password: boolean;
-  has_keychain_password: boolean;
+  has_keychain_password: boolean | null;
   detected_key_path: string | null;
 }
 

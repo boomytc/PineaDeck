@@ -158,8 +158,13 @@ pub async fn update_config(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn get_credential_status(state: State<'_, TauriAppState>) -> CredentialStatusResponse {
-    state.runtime().credential_status()
+pub fn get_credential_status(
+    state: State<'_, TauriAppState>,
+) -> Result<CredentialStatusResponse, String> {
+    state
+        .runtime()
+        .credential_status()
+        .map_err(|err| err.to_string())
 }
 
 // ==================== 设备连接、认证与板端应用 ====================

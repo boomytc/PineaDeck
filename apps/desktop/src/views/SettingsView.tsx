@@ -570,6 +570,11 @@ export function SettingsView({
                   }
                 />
               </div>
+              {credentialStatus?.has_keychain_password === null ? (
+                <span role="status">
+                  未查询系统钥匙串，临时密码仅在本次运行期间有效。
+                </span>
+              ) : null}
               <div className="schema-list-add">
                 <input
                   id="runtime-ssh-pwd"

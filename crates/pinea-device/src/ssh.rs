@@ -24,7 +24,7 @@ use russh::{ChannelMsg, Disconnect};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::credential::CredentialProvider;
 use crate::endpoints::{endpoint_kind_for_host, is_usb_host};
@@ -199,9 +199,48 @@ pub trait SshTransport: Send + Sync {
     ) -> DeviceResult<SshStream>;
 }
 
-/// 内部 `russh` 客户端事件处理器。
+fn verify_host_key(dir: &std::path::Path, endpoint: &str, fingerprint: &str) -> DeviceResult<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{:x}", Sha256::digest(endpoint.as_bytes())));
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    file.lock()?;
+    let mut saved = String::new();
+    file.read_to_string(&mut saved)?;
+    let record = format!("{endpoint} {fingerprint}");
+    if saved.is_empty() {
+        file.write_all(record.as_bytes())?;
+        file.sync_all()?;
+    } else if saved != record {
+        return Err(DeviceError::Auth(format!(
+            "{endpoint} 主机密钥发生变化，已阻断连接。请核实设备身份后再重置记录 {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn host_identity_survives_restart_and_rejects_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |endpoint, key| verify_host_key(dir.path(), endpoint, key);
+    check("board:22", "A").unwrap();
+    check("board:22", "A").unwrap();
+    assert!(check("board:22", "B").is_err());
+    check("board:22", "A").unwrap();
+    check("board:2222", "B").unwrap();
+}
+
 struct PineaRusshHandler {
-    host: String,
+    endpoint: String,
+    dir: PathBuf,
+    rejection: Arc<std::sync::Mutex<Option<DeviceError>>>,
 }
 
 impl client::Handler for PineaRusshHandler {
@@ -211,26 +250,36 @@ impl client::Handler for PineaRusshHandler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        debug!(
-            host = %self.host,
-            key_info = ?server_public_key,
-            "已接受松果 CAM 设备 SSH 主机公钥"
-        );
+        let fingerprint = server_public_key
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256);
+        if let Err(err) = verify_host_key(&self.dir, &self.endpoint, &fingerprint.to_string()) {
+            *self.rejection.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+            return Ok(false);
+        }
         Ok(true)
     }
 }
 
-/// 基于纯 Rust `russh` 的真实 SSH 传输实现（零外部二进制、零临时脚本）。
+/// 纯 Rust SSH 传输，按主机和端口持久化首次信任的指纹。
 #[derive(Debug, Default, Clone)]
-pub struct RusshTransport;
+pub struct RusshTransport {
+    host_keys: Option<PathBuf>,
+}
 
 impl RusshTransport {
-    /// 创建纯 Rust `russh` 传输实例。
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_host_keys(dir: PathBuf) -> Self {
+        Self {
+            host_keys: Some(dir),
+        }
     }
 
     async fn connect_and_authenticate(
+        &self,
         target: &SshTarget,
         auth: &SshAuth,
         keepalive: bool,
@@ -244,8 +293,18 @@ impl RusshTransport {
             config.inactivity_timeout = Some(target.connect_timeout.max(Duration::from_secs(10)));
         }
 
+        let rejection = Arc::new(std::sync::Mutex::new(None));
+        let dir = match &self.host_keys {
+            Some(dir) => dir.clone(),
+            None => pinea_paths::resolve_paths()
+                .map_err(|e| DeviceError::Credential(e.to_string()))?
+                .config_dir
+                .join("host_keys"),
+        };
         let handler = PineaRusshHandler {
-            host: target.host.clone(),
+            endpoint: format!("{}:{}", target.host.to_ascii_lowercase(), target.port),
+            dir,
+            rejection: rejection.clone(),
         };
         let addr = (target.host.as_str(), target.port);
         let connect_fut = client::connect(Arc::new(config), addr, handler);
@@ -257,7 +316,13 @@ impl RusshTransport {
                 timeout_ms: target.connect_timeout.as_millis() as u64,
             })?
             .map_err(|err| {
-                DeviceError::Connection(format!("{}:{}: {err}", target.host, target.port))
+                rejection
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .unwrap_or_else(|| {
+                        DeviceError::Connection(format!("{}:{}: {err}", target.host, target.port))
+                    })
             })?;
 
         Self::authenticate(&mut session, target, auth).await?;
@@ -379,7 +444,7 @@ impl SshTransport for RusshTransport {
         command: &str,
         options: ExecOptions,
     ) -> DeviceResult<ExecOutput> {
-        let session = Self::connect_and_authenticate(target, auth, false).await?;
+        let session = self.connect_and_authenticate(target, auth, false).await?;
         let host = target.host.clone();
         let exec_timeout = options.timeout;
 
@@ -409,7 +474,7 @@ impl SshTransport for RusshTransport {
                 Ok::<(), DeviceError>(())
             };
 
-            let read_fut = async move {
+            let read_fut = async {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 let mut exit_code: Option<i32> = None;
@@ -440,7 +505,11 @@ impl SshTransport for RusshTransport {
                 Ok::<(Vec<u8>, Vec<u8>, i32), DeviceError>((
                     stdout,
                     stderr,
-                    exit_code.unwrap_or(0),
+                    exit_code.ok_or_else(|| DeviceError::CommandFailed {
+                        host: host.clone(),
+                        exit_code: -1,
+                        stderr: "SSH 通道提前关闭，无法确认命令结果".into(),
+                    })?,
                 ))
             };
 
@@ -477,7 +546,7 @@ impl SshTransport for RusshTransport {
         auth: &SshAuth,
         command: &str,
     ) -> DeviceResult<SshStream> {
-        let session = Self::connect_and_authenticate(target, auth, true).await?;
+        let session = self.connect_and_authenticate(target, auth, true).await?;
         let host = target.host.clone();
 
         let channel = session

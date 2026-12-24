@@ -214,16 +214,15 @@ async fn handle_daemon(action: DaemonAction) -> Result<(), String> {
 
             // 先完成端口绑定确认无冲突，再执行 runtime.start() 写入 daemon.json 与拉起插件，
             // 避免端口被运行中实例占用时误覆盖或删除在跑实例的 daemon.json。
-            let cfg = runtime.config();
-            let bind_addr = format!("{}:{}", cfg.server.host, runtime.http_port());
+            let bind_addr = format!("{}:{}", runtime.bind_host(), runtime.http_port());
             let listener = TcpListener::bind(&bind_addr).await.map_err(|err| {
                 format!("绑定监听地址 {bind_addr} 失败（可能已有守护进程正在运行）: {err}")
             })?;
-            let bound_port = listener
+            let bound_addr = listener
                 .local_addr()
-                .map_err(|err| format!("读取监听端口失败: {err}"))?
-                .port();
-            runtime.set_bound_http_port(bound_port);
+                .map_err(|err| format!("读取监听端口失败: {err}"))?;
+            let bound_port = bound_addr.port();
+            runtime.set_bound_http_addr(bound_addr);
 
             runtime.start().await.map_err(|err| err.to_string())?;
 

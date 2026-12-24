@@ -458,6 +458,8 @@ export function App({ client: injectedClient }: AppProps) {
         }
         if (credRes.status === "fulfilled") {
           setCredentialStatus(credRes.value);
+        } else {
+          notify("warn", "无法读取设备凭据状态，请检查系统钥匙串权限");
         }
         if (mirrorRes.status === "fulfilled") {
           setMirrorStatus(mirrorRes.value);

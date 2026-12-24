@@ -53,7 +53,7 @@ pub struct CredentialStatusSummary {
     pub auth_mode: SshAuthMode,
     pub ssh_key_path: String,
     pub has_memory_password: bool,
-    pub has_keychain_password: bool,
+    pub has_keychain_password: Option<bool>,
     pub local_public_keys: Vec<LocalPublicKeyInfo>,
 }
 
@@ -396,17 +396,24 @@ impl CredentialProvider {
     }
 
     /// 返回脱敏凭据状态摘要（严禁包含明文密码）。
-    pub fn status_summary(&self, device_cfg: &DeviceConfig) -> CredentialStatusSummary {
+    pub fn status_summary(
+        &self,
+        device_cfg: &DeviceConfig,
+    ) -> DeviceResult<CredentialStatusSummary> {
         let has_keychain = self
-            .load_keychain_password(device_cfg)
-            .ok()
-            .flatten()
+            .load_keychain_password(device_cfg)?
             .is_some_and(|cred| !cred.is_empty());
-        let preferred = if device_cfg.ssh_key_path.trim().is_empty() {
-            None
-        } else {
-            Some(device_cfg.ssh_key_path.as_str())
-        };
+        Ok(self.status_with_keychain_state(device_cfg, Some(has_keychain)))
+    }
+
+    /// 构造操作回执，不为读取未知状态而访问系统钥匙串。
+    pub fn status_with_keychain_state(
+        &self,
+        device_cfg: &DeviceConfig,
+        has_keychain: Option<bool>,
+    ) -> CredentialStatusSummary {
+        let preferred = (!device_cfg.ssh_key_path.trim().is_empty())
+            .then_some(device_cfg.ssh_key_path.as_str());
         CredentialStatusSummary {
             auth_mode: device_cfg.auth_mode,
             ssh_key_path: device_cfg.ssh_key_path.clone(),
