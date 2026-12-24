@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 
 import { isAppProtected } from "../api/protection";
 import type { BoardAppInfo } from "../api/types";
@@ -14,10 +14,10 @@ import { ContextMenu, type ContextMenuItem } from "../components/ui/ContextMenu"
 import { ConfirmDialog } from "../components/ui/Dialog";
 import { Popover } from "../components/ui/Popover";
 import { SegmentedControl, type SegmentedOption } from "../components/ui/SegmentedControl";
+import { useTileDrag } from "./useTileDrag";
 import { useUrlParam } from "../url_state";
 
 const DEFAULT_VISIBLE_APPS = 24;
-const DRAG_THRESHOLD_PX = 6;
 const TILE_LAYOUT_SPRING = { type: "spring" as const, stiffness: 500, damping: 36 };
 const FLOATING_BAR_SPRING = { type: "spring" as const, stiffness: 480, damping: 36 };
 
@@ -50,7 +50,7 @@ function normalizeAppsTab(raw: string): AppsTab {
   return raw === "custom" ? "custom" : "all";
 }
 
-function sortByOrder(apps: readonly BoardAppInfo[]): BoardAppInfo[] {
+export function sortByOrder(apps: readonly BoardAppInfo[]): BoardAppInfo[] {
   return [...apps].sort((a, b) => {
     const ao = a.order_index ?? Number.MAX_SAFE_INTEGER;
     const bo = b.order_index ?? Number.MAX_SAFE_INTEGER;
@@ -113,6 +113,52 @@ function AppIcon({
   );
 }
 
+function TileContent({ app, busy, getAppIconUrl }: {
+  app: BoardAppInfo;
+  busy: boolean;
+  getAppIconUrl: DeckViewProps["getAppIconUrl"];
+}) {
+  const subtitle = app.description.trim() || app.author.trim();
+  return (
+    <>
+      <AppIcon
+        src={getAppIconUrl(app.id, app.icon_hash)}
+        iconPath={app.icon_path}
+        iconHash={app.icon_hash}
+        name={app.name}
+      />
+
+      <div className="app-tile-body">
+        <div className="app-tile-head">
+          <span className="app-tile-name">{app.name}</span>
+          {app.running ? (
+            <span className="app-tile-running">
+              <span className="status-dot dot-ok" aria-hidden="true" />
+              <span>运行中</span>
+            </span>
+          ) : null}
+          {busy ? (
+            <span className="app-tile-status">处理中...</span>
+          ) : null}
+        </div>
+        {subtitle ? (
+          <span className="app-tile-desc">{subtitle}</span>
+        ) : null}
+      </div>
+    </>
+  );
+}
+
+function moveToSlot(apps: readonly BoardAppInfo[], source: string, target: string) {
+  const from = apps.findIndex(app => app.id === source);
+  const to = apps.findIndex(app => app.id === target);
+  if (from < 0 || to < 0 || from === to) return apps;
+  const next = [...apps];
+  next.splice(from, 1);
+  next.splice(to, 0, apps[from]!);
+  return next;
+}
+
 /** v2「应用」主工作区：未连接硬件引导舞台 + 3–4 列无边框应用网格、直接拖拽重排与右键/弹窗卸载。 */
 export function DeckView({
   boardConnected,
@@ -140,25 +186,25 @@ export function DeckView({
   const [openMenuAppId, setOpenMenuAppId] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
 
-  // 直接拖拽重排草稿（drag-commit + FLIP）
-  const [orderedIds, setOrderedIds] = useState<string[]>(() =>
-    sortByOrder(apps).map((a) => a.id),
-  );
-  const [orderDirty, setOrderDirty] = useState(false);
+  const [draft, setDraft] = useState<string[] | null>(null);
   const [savingOrder, setSavingOrder] = useState(false);
-  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const savedApps = useMemo(() => sortByOrder(apps), [apps]);
+  const orderedApps = useMemo(() => {
+    if (!draft) return savedApps;
+    const remaining = new Map(savedApps.map((app) => [app.id, app]));
+    const ordered: BoardAppInfo[] = [];
+    for (const id of draft) {
+      const app = remaining.get(id);
+      if (app) ordered.push(app);
+      remaining.delete(id);
+    }
+    return [...ordered, ...remaining.values()];
+  }, [draft, savedApps]);
+  const orderDirty = orderedApps.some((app, i) => app.id !== savedApps[i]?.id);
 
-  const draggedIdRef = useRef<string | null>(null);
-  const pointerDragRef = useRef<{
-    appId: string;
-    pointerId: number;
-    startX: number;
-    startY: number;
-    active: boolean;
-  } | null>(null);
-  const suppressClickRef = useRef(false);
-
-  draggedIdRef.current = draggedId;
+  useEffect(() => {
+    if (!boardConnected || !orderDirty) setDraft(null);
+  }, [boardConnected, orderDirty]);
 
   // 通知宿主当前是否弹出浮动保存排序条，协调全屏唯一主按钮
   useLayoutEffect(() => {
@@ -171,38 +217,6 @@ export function DeckView({
       onReorderModeChange?.(false);
     };
   }, [onReorderModeChange]);
-
-  useEffect(() => {
-    if (!orderDirty) {
-      setOrderedIds(sortByOrder(apps).map((a) => a.id));
-    }
-  }, [apps, orderDirty]);
-
-  const appById = useMemo(() => {
-    const map = new Map<string, BoardAppInfo>();
-    for (const app of apps) {
-      map.set(app.id, app);
-    }
-    return map;
-  }, [apps]);
-
-  const orderedApps = useMemo(() => {
-    const list: BoardAppInfo[] = [];
-    const seen = new Set<string>();
-    for (const id of orderedIds) {
-      const app = appById.get(id);
-      if (app) {
-        list.push(app);
-        seen.add(id);
-      }
-    }
-    for (const app of apps) {
-      if (!seen.has(app.id)) {
-        list.push(app);
-      }
-    }
-    return list;
-  }, [orderedIds, appById, apps]);
 
   const trimmedQuery = query.trim();
 
@@ -231,31 +245,22 @@ export function DeckView({
     : filteredApps;
   const hasMoreApps = shouldTruncate && filteredApps.length > DEFAULT_VISIBLE_APPS;
 
-  const reorderAppIds = useCallback((sourceId: string, targetId: string): void => {
-    if (!sourceId || !targetId || sourceId === targetId) {
-      return;
-    }
-    setOrderedIds((prev) => {
-      const base = prev.length > 0 ? prev : sortByOrder(apps).map((a) => a.id);
-      const fromIdx = base.indexOf(sourceId);
-      const toIdx = base.indexOf(targetId);
-      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) {
-        return prev;
-      }
-      const next = [...base];
-      const [moved] = next.splice(fromIdx, 1);
-      next.splice(toIdx, 0, moved!);
-      return next;
-    });
-    setOrderDirty(true);
-  }, [apps]);
+  const reorderAppIds = useCallback((source: string, target: string) => {
+    const ids = moveToSlot(filteredApps, source, target).map(app => app.id);
+    // 筛选时只调整匹配的槽位，隐藏应用保持原位。
+    const slots = new Set(ids);
+    let index = 0;
+    setDraft(orderedApps.map(({ id }) => slots.has(id) ? ids[index++]! : id));
+  }, [filteredApps, orderedApps]);
+  const drag = useTileDrag(
+    boardConnected && !loading && !savingOrder && filteredApps.length > 1,
+    reorderAppIds,
+  );
 
-  const armSuppressClick = useCallback(() => {
-    suppressClickRef.current = true;
-    setTimeout(() => {
-      suppressClickRef.current = false;
-    }, 80);
-  }, []);
+  const previewApps = drag.preview
+    ? moveToSlot(visibleApps, drag.preview.source, drag.preview.target)
+    : visibleApps;
+  const floatingApp = drag.preview && visibleApps.find(app => app.id === drag.preview?.source);
 
   const handleSelectTab = (nextTab: AppsTab): void => {
     setOpenMenuAppId(null);
@@ -275,7 +280,7 @@ export function DeckView({
   };
 
   const handleLaunch = async (app: BoardAppInfo): Promise<void> => {
-    if (busyAppId === app.id) {
+    if (savingOrder || busyAppId === app.id) {
       return;
     }
     setBusyAppId(app.id);
@@ -299,87 +304,18 @@ export function DeckView({
   };
 
   const handleResetOrder = (): void => {
-    setOrderedIds(sortByOrder(apps).map((a) => a.id));
-    setOrderDirty(false);
+    setDraft(null);
   };
 
   const handleSaveOrder = async (): Promise<void> => {
     setSavingOrder(true);
     try {
       await onSaveDesktopOrder(orderedApps.map((a) => a.id));
-      setOrderDirty(false);
+      setDraft(null);
     } catch {
       // 错误提示已由宿主统一通知，保留未保存状态便于重试
     } finally {
       setSavingOrder(false);
-    }
-  };
-
-  const handleTilePointerDown = (
-    event: React.PointerEvent<HTMLDivElement>,
-    appId: string,
-  ): void => {
-    if (typeof event.button === "number" && event.button !== 0) {
-      return;
-    }
-    const target = event.target as HTMLElement | null;
-    if (target?.closest("[data-tile-menu-trigger='true']")) {
-      return;
-    }
-    pointerDragRef.current = {
-      appId,
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      active: false,
-    };
-  };
-
-  const handleTilePointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
-    const state = pointerDragRef.current;
-    if (!state || state.pointerId !== event.pointerId) {
-      return;
-    }
-    const dist = Math.hypot(event.clientX - state.startX, event.clientY - state.startY);
-    if (!state.active) {
-      if (dist <= DRAG_THRESHOLD_PX) {
-        return;
-      }
-      state.active = true;
-      setDraggedId(state.appId);
-    }
-
-    if (typeof document.elementFromPoint === "function") {
-      const hovered = document.elementFromPoint(event.clientX, event.clientY);
-      const targetTile = hovered?.closest<HTMLElement>("[data-app-id]");
-      const targetId = targetTile?.dataset.appId;
-      if (targetId && targetId !== state.appId) {
-        reorderAppIds(state.appId, targetId);
-      }
-    }
-  };
-
-  const finishPointerDrag = (event: React.PointerEvent<HTMLDivElement>): void => {
-    const state = pointerDragRef.current;
-    if (!state || state.pointerId !== event.pointerId) {
-      return;
-    }
-    const wasActive = state.active;
-    pointerDragRef.current = null;
-    if (wasActive) {
-      setDraggedId(null);
-      armSuppressClick();
-    }
-  };
-
-  const cancelPointerDrag = (): void => {
-    const state = pointerDragRef.current;
-    if (!state) {
-      return;
-    }
-    pointerDragRef.current = null;
-    if (state.active) {
-      setDraggedId(null);
     }
   };
 
@@ -426,7 +362,7 @@ export function DeckView({
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              disabled={refreshing}
+              disabled={refreshing || savingOrder}
               onClick={() => void handleRefresh()}
             >
               {refreshing ? "刷新中..." : "刷新应用"}
@@ -454,12 +390,11 @@ export function DeckView({
             </div>
           ) : (
             <>
-              <div className="app-grid" role="list" aria-label="设备应用列表">
-                {visibleApps.map((app) => {
+              <div className={drag.preview ? "app-grid is-reordering" : "app-grid"} role="list" aria-label="设备应用列表">
+                {previewApps.map((app) => {
                   const locked = isAppProtected(app);
                   const isBusy = busyAppId === app.id;
-                  const isDragging = draggedId === app.id;
-                  const subtitle = app.description.trim() || app.author.trim();
+                  const isDragging = drag.preview?.source === app.id;
 
                   const menuItems: ContextMenuItem[] = [
                     {
@@ -491,7 +426,7 @@ export function DeckView({
                     <motion.div
                       key={app.id}
                       layout="position"
-                      transition={TILE_LAYOUT_SPRING}
+                      transition={isDragging ? { duration: 0 } : TILE_LAYOUT_SPRING}
                       role="listitem"
                       className="app-tile-cell"
                     >
@@ -501,55 +436,24 @@ export function DeckView({
                             isBusy ? " is-launching" : ""
                           }`}
                           data-app-id={app.id}
-                          draggable
+                          draggable={false}
                           title={
                             locked
                               ? "系统预装应用不可卸载，可拖拽排序或点击启动"
                               : `点击启动 ${app.name}，拖拽调整顺序`
                           }
-                          onPointerDown={(e) => handleTilePointerDown(e, app.id)}
-                          onPointerMove={handleTilePointerMove}
-                          onPointerUp={finishPointerDrag}
-                          onPointerCancel={cancelPointerDrag}
-                          onDragStart={(e) => {
-                            pointerDragRef.current = null;
-                            setDraggedId(app.id);
-                            if (e.dataTransfer) {
-                              e.dataTransfer.effectAllowed = "move";
-                              try {
-                                e.dataTransfer.setData("text/plain", app.id);
-                              } catch {
-                                // 忽略部分测试环境 dataTransfer 限制
-                              }
-                            }
-                          }}
-                          onDragOver={(e) => {
-                            e.preventDefault();
-                            const activeDragId = draggedIdRef.current;
-                            if (activeDragId && activeDragId !== app.id) {
-                              reorderAppIds(activeDragId, app.id);
-                            }
-                          }}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            const activeDragId = draggedIdRef.current;
-                            if (activeDragId && activeDragId !== app.id) {
-                              reorderAppIds(activeDragId, app.id);
-                            }
-                            setDraggedId(null);
-                            armSuppressClick();
-                          }}
-                          onDragEnd={() => {
-                            setDraggedId(null);
-                            armSuppressClick();
-                          }}
+                          onPointerDown={(e) => drag.start(e, app.id)}
+                          onDragStart={(e) => e.preventDefault()}
                           onClick={() => {
-                            if (suppressClickRef.current) {
+                            if (drag.suppressClick.current) {
                               return;
                             }
                             void handleLaunch(app);
                           }}
                         >
+                          {filteredApps.length > 1 ? (
+                            <span className="app-tile-grip" aria-hidden="true" title="拖动调整顺序" />
+                          ) : null}
                           <div
                             className="app-tile-trigger"
                             role="button"
@@ -562,30 +466,7 @@ export function DeckView({
                               }
                             }}
                           >
-                            <AppIcon
-                              src={getAppIconUrl(app.id, app.icon_hash)}
-                              iconPath={app.icon_path}
-                              iconHash={app.icon_hash}
-                              name={app.name}
-                            />
-
-                            <div className="app-tile-body">
-                              <div className="app-tile-head">
-                                <span className="app-tile-name">{app.name}</span>
-                                {app.running ? (
-                                  <span className="app-tile-running">
-                                    <span className="status-dot dot-ok" aria-hidden="true" />
-                                    <span>运行中</span>
-                                  </span>
-                                ) : null}
-                                {isBusy ? (
-                                  <span className="app-tile-status">处理中...</span>
-                                ) : null}
-                              </div>
-                              {subtitle ? (
-                                <span className="app-tile-desc">{subtitle}</span>
-                              ) : null}
-                            </div>
+                            <TileContent app={app} busy={isBusy} getAppIconUrl={getAppIconUrl} />
                           </div>
 
                           {!locked ? (
@@ -594,7 +475,6 @@ export function DeckView({
                               data-tile-menu-trigger="true"
                               onClick={(e) => e.stopPropagation()}
                               onPointerDown={(e) => e.stopPropagation()}
-                              onDragStart={(e) => e.preventDefault()}
                             >
                               <Popover
                                 open={openMenuAppId === app.id}
@@ -665,6 +545,16 @@ export function DeckView({
             </>
           )}
 
+          <div ref={drag.floating} aria-hidden="true" className="app-drag-floating">
+            {floatingApp && (
+              <div className="app-tile">
+                <span className="app-tile-grip" />
+                <div className="app-tile-trigger">
+                  <TileContent app={floatingApp} busy={false} getAppIconUrl={getAppIconUrl} />
+                </div>
+              </div>
+            )}
+          </div>
           <AnimatePresence>
             {orderDirty ? (
               <motion.div

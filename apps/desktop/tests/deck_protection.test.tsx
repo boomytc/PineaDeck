@@ -46,6 +46,35 @@ const SAMPLE_APPS: BoardAppInfo[] = [
   },
 ];
 
+function pointer(target: Element | Window, type: string, x: number, id = 1) {
+  const event = new MouseEvent(type, { bubbles: true, clientX: x, clientY: 10 });
+  Object.defineProperty(event, "pointerId", { value: id });
+  fireEvent(target, event);
+}
+
+function hover(tile: Element | null) {
+  // jsdom 没有布局引擎，给目标槽位设置固定几何尺寸。
+  if (tile) {
+    const cells = tile.closest(".app-grid")!.querySelectorAll(".app-tile-cell");
+    for (const cell of cells) {
+      Object.defineProperties(cell, {
+        offsetLeft: { configurable: true, value: cell.contains(tile) ? 100 : 0 },
+        offsetWidth: { configurable: true, value: 90 },
+        offsetHeight: { configurable: true, value: 68 },
+      });
+    }
+  }
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => tile });
+}
+
+function drag(source: Element, target: Element) {
+  hover(target);
+  pointer(source, "pointerdown", 10);
+  pointer(window, "pointermove", 110);
+  pointer(window, "pointermove", 111);
+  pointer(window, "pointerup", 111);
+}
+
 const IDLE_MIRROR: MirrorStatus = {
   state: "idle",
   host: null,
@@ -87,6 +116,7 @@ describe("v2 DeckView 网格、直接拖拽重排、右键/弹窗卸载与伴随
 
   afterEach(() => {
     vi.useRealTimers();
+    Reflect.deleteProperty(document, "elementFromPoint");
     cleanup();
     window.history.replaceState(null, "", "/");
   });
@@ -204,12 +234,8 @@ describe("v2 DeckView 网格、直接拖拽重排、右键/弹窗卸载与伴随
     const monitorTile = container.querySelector('[data-app-id="sys_monitor"]')!;
     const launcherTile = container.querySelector('[data-app-id="launcher"]')!;
 
-    // 将 sys_monitor 拖拽到 launcher 位置（含原生 pointerDown + dragStart，校验释放后零残留缩放）
-    fireEvent.pointerDown(monitorTile, { button: 0, pointerId: 1 });
-    fireEvent.dragStart(monitorTile);
-    fireEvent.dragOver(launcherTile);
-    fireEvent.drop(launcherTile);
-    fireEvent.dragEnd(monitorTile);
+    drag(monitorTile, launcherTile);
+    expect(container.querySelector("[data-app-id]")).toBe(monitorTile);
 
     expect(await screen.findByText("已调整桌面顺序")).toBeDefined();
     expect(onReorderModeChange).toHaveBeenLastCalledWith(true);
@@ -227,15 +253,88 @@ describe("v2 DeckView 网格、直接拖拽重排、右键/弹窗卸载与伴随
     // 再次拖拽并保存排序
     const monitorTile2 = container.querySelector('[data-app-id="sys_monitor"]')!;
     const cameraTile2 = container.querySelector('[data-app-id="camera"]')!;
-    fireEvent.dragStart(monitorTile2);
-    fireEvent.drop(cameraTile2);
-    fireEvent.dragEnd(monitorTile2);
+    drag(monitorTile2, cameraTile2);
 
     const saveBtn = await screen.findByRole("button", { name: "保存排序" });
     fireEvent.click(saveBtn);
     await waitFor(() => {
       expect(onSaveDesktopOrder).toHaveBeenCalledWith(["launcher", "sys_monitor", "camera"]);
     });
+  });
+
+  it("拖动时实时挤开卡片，取消或拖回原位不保存、不启动", () => {
+    const launch = vi.fn();
+    const { container } = render(
+      <DeckView boardConnected apps={SAMPLE_APPS} getAppIconUrl={() => ""}
+        onRefreshApps={vi.fn()} onLaunchApp={launch} onUninstallApp={vi.fn()}
+        onSaveDesktopOrder={vi.fn()} />,
+    );
+    const first = container.querySelector('[data-app-id="launcher"]')!;
+    const last = container.querySelector('[data-app-id="sys_monitor"]')!;
+    const ids = () => Array.from(container.querySelectorAll<HTMLElement>("[data-app-id]"), el => el.dataset.appId);
+    const initial = ids();
+    expect(first.getAttribute("draggable")).toBe("false");
+    for (const cancel of ["pointercancel", "lostpointercapture", "blur", "escape", "outside"]) {
+      hover(last);
+      pointer(first, "pointerdown", 10);
+      pointer(window, "pointermove", 12);
+      expect(container.querySelector(".is-dragging")).toBeNull();
+      pointer(window, "pointermove", 101);
+      pointer(window, "pointermove", 102);
+      expect(ids()).toEqual(["camera", "sys_monitor", "launcher"]);
+      expect(first.classList.contains("is-dragging")).toBe(true);
+      expect(container.querySelector(".app-drag-floating .app-tile-name")?.textContent).toBe("设备桌面");
+      expect(screen.queryByText("保存排序")).toBeNull();
+      pointer(window, "pointermove", 101);
+      expect(ids()).toEqual(["camera", "sys_monitor", "launcher"]);
+      if (cancel === "escape") fireEvent.keyDown(window, { key: "Escape" });
+      else if (cancel === "outside") hover(null);
+      else if (cancel === "blur") fireEvent.blur(window);
+      else pointer(first.closest(".app-grid")!, cancel, 102);
+      pointer(window, "pointerup", 102);
+      fireEvent.click(first);
+      expect(container.querySelector(".is-dragging")).toBeNull();
+      expect(ids()).toEqual(initial);
+      expect(screen.queryByText("保存排序")).toBeNull();
+    }
+    expect(launch).not.toHaveBeenCalled();
+    drag(first, last);
+    expect(ids()).toEqual(["camera", "sys_monitor", "launcher"]);
+    fireEvent.click(first);
+    expect(launch).not.toHaveBeenCalled();
+    drag(first, container.querySelector('[data-app-id="camera"]')!);
+    expect(ids()).toEqual(initial);
+    pointer(first, "pointerdown", 10);
+    pointer(window, "pointerup", 10);
+    fireEvent.click(first);
+    expect(launch).toHaveBeenCalledWith("launcher");
+  });
+
+  it("筛选排序保留隐藏项的位置，保存期间锁定，失败后重试原草稿", async () => {
+    const apps = makeManyApps(26);
+    apps[1] = SAMPLE_APPS[1]!;
+    let reject!: () => void;
+    const save = vi.fn<() => Promise<void>>()
+      .mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = () => fail(new Error("离线")); }))
+      .mockResolvedValue(undefined);
+    const { container } = render(
+      <DeckView boardConnected apps={apps} getAppIconUrl={() => ""}
+        onRefreshApps={vi.fn()} onLaunchApp={vi.fn()} onUninstallApp={vi.fn()}
+        onSaveDesktopOrder={save} />,
+    );
+    fireEvent.click(screen.getByRole("radio", { name: "用户应用" }));
+    const first = container.querySelector('[data-app-id="app_1"]')!;
+    const next = container.querySelector('[data-app-id="app_3"]')!;
+    drag(first, next);
+    fireEvent.click(screen.getByText("保存排序"));
+    expect(screen.getByText("保存中...")).toBeDefined();
+    drag(first, next);
+    await act(async () => reject());
+    fireEvent.click(screen.getByText("保存排序"));
+    const expected = ["app_3", "camera", "app_1", ...apps.slice(3).map(app => app.id)];
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    expect(save).toHaveBeenNthCalledWith(1, expected);
+    expect(save).toHaveBeenNthCalledWith(2, expected);
   });
 
   it("默认可见上限为 24 项，超 24 项才展示「显示更多」且搜索展示全部匹配项", () => {

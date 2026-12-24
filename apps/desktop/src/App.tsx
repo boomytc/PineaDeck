@@ -47,7 +47,7 @@ import {
   writeRouteToUrl,
   type ActiveRoute,
 } from "./url_state";
-import { DeckView } from "./views/DeckView";
+import { DeckView, sortByOrder } from "./views/DeckView";
 import { LogsView } from "./views/LogsView";
 import { PluginsView } from "./views/PluginsView";
 import { SettingsView } from "./views/SettingsView";
@@ -187,6 +187,7 @@ export function App({ client: injectedClient }: AppProps) {
   const eventListenersRef = useRef<Set<(event: DaemonEvent) => void>>(new Set());
   const themeListenersRef = useRef<Set<(nextTheme: ThemeMode) => void>>(new Set());
   const pluginListRequest = useRef(0);
+  const appListRequest = useRef(0);
   const knownPluginIdsRef = useRef<Set<string>>(new Set());
   const appsRef = useRef<readonly BoardAppInfo[]>(apps);
   const pluginsRef = useRef<readonly PluginConsoleItem[]>(plugins);
@@ -391,15 +392,36 @@ export function App({ client: injectedClient }: AppProps) {
     return () => mq.removeEventListener("change", syncResolvedTheme);
   }, [theme]);
 
-  const refreshApps = useCallback(async () => {
+  const clearApps = useCallback(() => {
+    ++appListRequest.current;
+    setAppsLoading(false);
+    setApps([]);
+  }, []);
+
+  const refreshApps = useCallback(async (expected?: readonly string[]) => {
+    const request = ++appListRequest.current;
     setAppsLoading(true);
     try {
       const next = await client.listBoardApps();
+      if (request !== appListRequest.current) {
+        if (expected) throw new Error("应用列表已变化");
+        return;
+      }
       setApps(next);
-    } catch {
-      // 未连接或本地服务暂不可用时保持当前列表
+      if (expected) {
+        const actual = sortByOrder(next);
+        if (actual.length !== expected.length || actual.some((app, i) => app.id !== expected[i])) {
+          throw new Error("设备返回的应用顺序不一致");
+        }
+      }
+    } catch (error) {
+      // 后台刷新可以保留旧列表，保存操作必须得到设备回读确认。
+      if (expected) {
+        const detail = error instanceof Error ? error.message : "读取设备列表失败";
+        throw new Error(`排序已提交，未能确认保存结果（${detail}）。请刷新核对或重试。`);
+      }
     } finally {
-      setAppsLoading(false);
+      if (request === appListRequest.current) setAppsLoading(false);
     }
   }, [client]);
 
@@ -508,7 +530,7 @@ export function App({ client: injectedClient }: AppProps) {
         case "daemon_state_changed":
           setDaemonStatus(event.payload);
           if (event.payload.board.state !== "connected") {
-            setApps([]);
+            clearApps();
           }
           break;
         case "device_status_changed":
@@ -518,7 +540,7 @@ export function App({ client: injectedClient }: AppProps) {
           if (event.payload.state === "connected") {
             void refreshApps();
           } else {
-            setApps([]);
+            clearApps();
           }
           break;
         case "mirror_state_changed":
@@ -540,7 +562,7 @@ export function App({ client: injectedClient }: AppProps) {
           break;
       }
     });
-  }, [baseUrlReady, client, daemonBaseUrl, refreshApps, refreshPlugins]);
+  }, [baseUrlReady, clearApps, client, daemonBaseUrl, refreshApps, refreshPlugins]);
 
   const boardConnected = daemonStatus?.board.state === "connected";
   const boardConnecting = daemonStatus?.board.state === "connecting";
@@ -591,12 +613,12 @@ export function App({ client: injectedClient }: AppProps) {
       if (res.board.state === "connected") {
         await refreshApps();
       } else {
-        setApps([]);
+        clearApps();
       }
     } catch (err) {
       handleActionError(err, "连接设备失败");
     }
-  }, [client, handleActionError, notify, refreshApps]);
+  }, [clearApps, client, handleActionError, notify, refreshApps]);
 
   const handleQuickConnect = useCallback(
     async (password: string) => {
@@ -820,6 +842,7 @@ export function App({ client: injectedClient }: AppProps) {
               <>
                 {route.kind === "builtin" && route.id === "deck" ? (
                   <DeckView
+                    key={daemonStatus?.board.active_host ?? "disconnected"}
                     boardConnected={boardConnected}
                     boardConnecting={boardConnecting}
                     boardError={daemonStatus?.board.last_error ?? null}
@@ -846,8 +869,8 @@ export function App({ client: injectedClient }: AppProps) {
                     onSaveDesktopOrder={async (orderedIds) => {
                       try {
                         await client.saveDesktopOrder(orderedIds);
+                        await refreshApps(orderedIds);
                         notify("info", "设备桌面排序已保存");
-                        await refreshApps();
                       } catch (err) {
                         handleActionError(err, "保存排序失败");
                         throw err;

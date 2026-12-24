@@ -768,6 +768,50 @@ describe("v2 URL 状态、三大核心视图与主壳集成回归测试", () => 
     replaceSpy.mockRestore();
   });
 
+  it("应用排序回读失败或顺序不符时可重试，确认设备顺序后才收起草稿", async () => {
+    const apps = ["first", "second"].map((id, order_index) => ({
+      id, name: id, order_index, description: "", author: "", version: "1",
+      running: false, protected: false, icon_path: null, icon_hash: null,
+    }));
+    const listBoardApps = vi.fn<PineaClient["listBoardApps"]>()
+      .mockResolvedValueOnce(apps)
+      .mockRejectedValueOnce(new Error("读取失败"))
+      .mockResolvedValueOnce(apps)
+      .mockResolvedValue(apps.map(app => ({ ...app, order_index: 1 - app.order_index })));
+    const saveDesktopOrder = vi.fn(async () => {});
+    const status = await createStubClient().getDaemonStatus();
+    const client = createStubClient({
+      listBoardApps, saveDesktopOrder,
+      getDaemonStatus: async () => ({
+        ...status,
+        board: { ...status.board, state: "connected", active_host: "test" },
+      }),
+    });
+    const { container } = render(<App client={client} />);
+    const first = await screen.findByRole("button", { name: "启动 first" });
+    const second = screen.getByRole("button", { name: "启动 second" });
+    Object.defineProperties(second.closest(".app-tile-cell")!, {
+      offsetLeft: { value: 90 },
+      offsetWidth: { value: 90 },
+      offsetHeight: { value: 68 },
+    });
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => second });
+    try {
+      fireEvent(first, new MouseEvent("pointerdown", { bubbles: true, clientX: 10 }));
+      fireEvent(window, new MouseEvent("pointermove", { clientX: 100 }));
+      fireEvent(window, new MouseEvent("pointerup", { clientX: 100 }));
+    } finally {
+      Reflect.deleteProperty(document, "elementFromPoint");
+    }
+    for (let i = 1; i <= 3; i++) {
+      fireEvent.click(await screen.findByRole("button", { name: "保存排序" }));
+      await waitFor(() => expect(listBoardApps).toHaveBeenCalledTimes(i + 1));
+      expect(saveDesktopOrder).toHaveBeenNthCalledWith(i, ["second", "first"]);
+      expect(container.querySelector("[data-app-id]")?.getAttribute("data-app-id")).toBe("second");
+    }
+    await waitFor(() => expect(screen.queryByLabelText("桌面排序未保存变更")).toBeNull());
+  });
+
   it("插件列表刷新乱序时忽略已经移除的旧记录", async () => {
     writeRouteToUrl({ kind: "builtin", id: "plugins" });
     const external = SAMPLE_PLUGINS[1]!;
